@@ -69,7 +69,7 @@ export default function opthist(pi: ExtensionAPI) {
 	});
 
 	pi.on("context", (event, ctx) => {
-		const messages = addNote(event.messages, open(ctx).path);
+		const messages = addNote(event.messages, open(ctx).path, databaseDir);
 		return messages ? { messages } : undefined;
 	});
 

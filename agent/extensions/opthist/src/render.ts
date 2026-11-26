@@ -153,20 +153,26 @@ export function paginate(text: string, pageChars: number): string[] {
 export const oneLine = (text: string) => text.replace(/\s*\n\s*/g, " ").trim();
 
 // The text has no counts, so it stays the same for the whole session and does not break the prompt cache.
-export function noteText(path: string): string {
+// databaseDir is undefined in the eval, whose tools have no session parameter.
+export function noteText(path: string, databaseDir?: string): string {
 	return [
 		"## Full history",
 		`Your full history is in the SQLite database ${path}. It is the single source of truth: it has every message of this session, also the messages before this summary. The summary above is incomplete.`,
 		`- ${pageToolName} shows row summaries, 20 rows per page, newest first. A row is one user request and the work done for it. Read page 1, then page 2 and later, until you have what you need. Use row numbers (#N) to refer to rows: page contents move when new rows arrive.`,
 		`- ${openToolName} shows the raw messages of one row. Use it when a summary is not enough.`,
+		...(databaseDir
+			? [
+					`- Other sessions have their own databases: ${databaseDir}/<session ID>.sqlite. Read them with the session parameter of ${pageToolName} and ${openToolName}, or with sqlite3 on that path. Do not look for another session's rows in this database.`,
+				]
+			: []),
 		`- If these tools are not enough, query the database directly, for example: sqlite3 ${path} "SELECT ...". Tables: entries, row_summaries. Views: branch (entries on the current branch), rows (one line for each row, with its summary). Before your first query, read the schema: SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view')`,
 	].join("\n");
 }
 
 // Adds the note to every compaction summary message. Returns undefined when there is none, so Pi keeps the messages.
-export function addNote<T extends { role: string }>(messages: T[], path: string): T[] | undefined {
+export function addNote<T extends { role: string }>(messages: T[], path: string, databaseDir?: string): T[] | undefined {
 	if (!messages.some((message) => message.role === "compactionSummary")) return undefined;
-	const note = noteText(path);
+	const note = noteText(path, databaseDir);
 	return messages.map((message) => {
 		if (message.role !== "compactionSummary") return message;
 		const summary = (message as { summary?: string }).summary ?? "";

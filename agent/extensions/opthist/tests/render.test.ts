@@ -34,6 +34,14 @@ describe("addNote", () => {
 		expect(noteText("/db")).toContain("Read page 1, then page 2 and later");
 		expect(noteText("/db")).toContain("Before your first query, read the schema: SELECT name, sql FROM sqlite_master");
 	});
+
+	test("names the folder of other sessions only when it is given", () => {
+		const other = "- Other sessions have their own databases: /dir/<session ID>.sqlite. Read them with the session parameter of history_page and history_open";
+		expect(noteText("/dir/a.sqlite", "/dir")).toContain(other);
+		expect(noteText("/dir/a.sqlite", "/dir").indexOf(other) < noteText("/dir/a.sqlite", "/dir").indexOf("- If these tools")).toBe(true);
+		expect(noteText("/dir/a.sqlite")).not.toContain("Other sessions");
+		expect((addNote([{ role: "compactionSummary", summary: "S" }], "/dir/a.sqlite", "/dir")![0] as { summary: string }).summary).toContain(other);
+	});
 });
 
 describe("row summary prompts", () => {
