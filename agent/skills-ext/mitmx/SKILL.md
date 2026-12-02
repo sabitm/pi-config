@@ -26,7 +26,7 @@ export MITMX_CONFDIR="$work/ca"
 "$mitmx" run --name mock-check -- curl --noproxy '' --max-time 10 "$mock_url"
 ```
 
-`run` sets proxy and CA environment variables for the child command. It stops the proxy when the command exits. It adds loopback hosts to `NO_PROXY` and `no_proxy`. The `curl --noproxy ''` option directs this one request through the proxy. For other clients, use their explicit proxy settings if they ignore those variables. Do not disable TLS verification or change system or browser trust stores.
+`run` sets proxy and CA environment variables for the child command. It stops the proxy when the command exits. It adds loopback hosts to `NO_PROXY` and `no_proxy`. The `curl --noproxy ''` option directs this one request through the proxy. For other clients, use their explicit proxy settings if they ignore those variables. Do not disable TLS verification or change system or browser trust stores. The `browser` subcommand is the narrow exception: it pins the session CA for its throwaway Chromium profile without changing a trust store.
 
 For Airouter, choose the side to observe. Proxy the test client for client-to-Airouter traffic. Proxy the development Airouter process for its outbound traffic if the upstream transport supports the proxy. Use a test database and a mock provider, not the normal development account or database.
 
@@ -35,6 +35,14 @@ For Airouter, choose the side to observe. Proxy the test client for client-to-Ai
 Start `"$mitmx" serve --json` as a managed background process. Wait for the first JSON line before starting the client. Read `proxy_url`, `ca_cert`, and `flows_jsonl` from that line. Configure the test client to use `proxy_url` and to trust the public `ca_cert` for HTTPS. `serve` does not configure other processes. Send `TERM` to the `mitmx` process you started and wait for it to exit so the proxy can flush its files.
 
 For an interactive app, use [ptyx](../ptyx/SKILL.md) with `--mitmx`. A trusted local mitmproxy addon can provide mock responses. Pass it with `-s` before the command separator for `run`, or with `--mitmx-script` in `ptyx spawn`.
+
+## Launch a throwaway browser
+
+`"$mitmx" browser --browser chrome https://example.com` starts the proxy and opens a fresh Chromium profile through it. It stops the proxy when the browser exits. The profile contains no normal browsing data. Use a new session name for each capture.
+
+Chromium does not read the session CA from a profile. `browser` pins that one CA with `--ignore-certificate-errors-spki-list`. The pin trusts only the generated CA; it does not disable TLS verification or change a trust store. Chrome shows an unsupported-command-line-flags banner. The pin still applies. If the switch stops working in a future Chrome version, use `serve` and configure the client CA yourself.
+
+Firefox uses a profile NSS import when `certutil` is available.
 
 ## Controlled egress
 
@@ -80,7 +88,7 @@ Look for `egress_mode`, `egress_engine`, `egress_impersonate`, and `egress_targe
 
 With `run`, find the files under `$XDG_STATE_HOME/mitmx/sessions/<name>/`. With `serve`, use the paths in the readiness JSON. Use a fresh session name for each run to avoid mixing events.
 
-- `flows.jsonl`: Match `request`, `response`, and `error` events by `id`. Check the method, host, path, status code, and byte counts. This file includes URLs and query strings. It does not include bodies or arbitrary headers.
+- `flows.jsonl`: Match `request`, `response`, and `error` events by `id`. Request events carry method, host, path, and request bytes. Response events add status code, content type, and response bytes. `response_bytes` uses the `content-length` header when present; otherwise it uses the captured body length. This file includes URLs and query strings. It does not include bodies or arbitrary headers.
 - `flows.mitm`: Open locally with mitmproxy tooling when you need headers or bodies. This file can contain credentials and private payloads.
 - `mitmdump.log`: Check for proxy startup, connection, or TLS errors. If JSONL is empty, verify the client used the proxy and did not take a loopback bypass. A response event may not appear until the response finishes.
 

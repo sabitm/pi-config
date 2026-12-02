@@ -28,6 +28,8 @@ certutil / the OS trust-store tools.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
@@ -120,6 +122,8 @@ def response(flow: http.HTTPFlow):
         "id": flow.id,
         "method": req.method,
         "url": req.pretty_url,
+        "host": req.pretty_host,
+        "path": req.path,
         "status_code": res.status_code,
         "reason": res.reason,
         "content_type": res.headers.get("content-type"),
@@ -280,6 +284,28 @@ def ensure_ca(confdir: Path, timeout: float = 15.0) -> Path:
                 proc.kill()
                 proc.wait(timeout=5)
         log_handle.close()
+
+
+def ca_spki_base64(ca_cert: Path) -> str:
+    # Chrome compares pins against SHA-256 of the DER SubjectPublicKeyInfo,
+    # not against the certificate itself.
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+    except ImportError as exc:
+        raise MitmxError(
+            "cryptography is required to compute the Chromium CA pin; "
+            "run mitmx through uv so dependencies are provisioned"
+        ) from exc
+    try:
+        cert = x509.load_pem_x509_certificate(ca_cert.read_bytes())
+        spki = cert.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    except Exception as exc:
+        raise MitmxError(f"cannot read CA certificate {ca_cert}: {exc}") from exc
+    return base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
 
 
 def certutil_has_nickname(db_dir: Path, nickname: str = CERT_NICKNAME) -> Optional[bool]:
@@ -776,10 +802,17 @@ def cmd_browser(args: argparse.Namespace) -> int:
         profile_dir = session.state_dir / "browser-profile"
         profile_dir.mkdir(parents=True, exist_ok=True)
         if kind == "chromium":
+            # Pin only the session CA; the throwaway profile leaves trust stores unchanged.
+            ca_spki = (
+                ca_spki_base64(session.ca_cert)
+                if session.ca_cert.exists()
+                else "<ca-spki>"
+            )
             cmd = [
                 exe,
                 f"--user-data-dir={profile_dir}",
                 f"--proxy-server={session.proxy_url}",
+                f"--ignore-certificate-errors-spki-list={ca_spki}",
                 "--no-first-run",
                 "--no-default-browser-check",
                 url,
@@ -808,6 +841,11 @@ def cmd_browser(args: argparse.Namespace) -> int:
         if args.dry_run:
             print(json.dumps({"browser": kind, "executable": exe, "cmd": cmd, "proxy_url": session.proxy_url, "profile_dir": str(profile_dir)}, indent=2))
             return 0
+        if kind == "chromium" and not args.quiet:
+            eprint(
+                f"{APP}: Chromium trusts the session CA by SPKI pin; "
+                "Chrome shows an unsupported-flag banner"
+            )
         try:
             return subprocess.call(cmd, env=session.env())
         except KeyboardInterrupt:
