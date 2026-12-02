@@ -6,7 +6,7 @@ export const openToolName = "history_open";
 export const sessionsToolName = "history_sessions";
 export const summaryMaxChars = 1500;
 export const rowSummaryContent = `Write: the request, what you did, the results, exact values (paths, versions, numbers, names), and decisions with their reasons. At most ${summaryMaxChars} characters.`;
-export const rowSummaryGuideline = `Before your final answer to each user request, call ${rowSummaryToolName} once. ${rowSummaryContent}`;
+export const rowSummaryGuideline = `Before you end your turn and wait for the user, call ${rowSummaryToolName} once. Do this also when your message is a plan, a question, or a choice for the user. ${rowSummaryContent}`;
 const historyTools = new Set([pageToolName, openToolName]);
 
 type Part = { type: string; text?: string; name?: string; arguments?: unknown };

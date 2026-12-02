@@ -52,6 +52,6 @@ describe("row summary prompts", () => {
 	});
 
 	test("the live guideline still tells the model to call row_summary", () => {
-		expect(rowSummaryGuideline).toContain("call row_summary once. Write: the request");
+		expect(rowSummaryGuideline).toContain("Before you end your turn and wait for the user, call row_summary once. Do this also when your message is a plan, a question, or a choice for the user. Write: the request");
 	});
 });
