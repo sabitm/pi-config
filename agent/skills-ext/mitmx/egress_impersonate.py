@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import logging
+import secrets
 from collections import namedtuple
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import h11
 from mitmproxy import ctx, http
 from mitmproxy.exceptions import OptionsError
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
@@ -17,6 +21,18 @@ HOP_BY_HOP = {
     b"proxy-authenticate", b"proxy-authorization", b"te", b"trailer",
     b"transfer-encoding", b"upgrade",
 }
+
+RELAY_TARGET_HEADER = "x-mitmx-egress-target"
+RELAY_TOKEN_HEADER = "x-mitmx-egress-token"
+RELAY_ATTEMPTS_HEADER = "x-mitmx-egress-attempts"
+RELAY_ERROR_HEADER = "x-mitmx-egress-error"
+RELAY_INTERNAL_HEADERS = {
+    RELAY_TARGET_HEADER.encode(),
+    RELAY_TOKEN_HEADER.encode(),
+    RELAY_ATTEMPTS_HEADER.encode(),
+    RELAY_ERROR_HEADER.encode(),
+}
+RELAY_MAX_BODY = 64 * 1024 * 1024
 
 # Bun 1.4.4 ClientHello values. BoringSSL re-sorts the four ECDHE CBC suites,
 # so the emitted order differs slightly; the set is exact, so JA4 matches Bun.
@@ -134,6 +150,36 @@ def end_to_end(fields, extra=()):
     return [(k, v) for k, v in fields if k.lower() not in blocked]
 
 
+def header_fields(headers) -> list[tuple[bytes, bytes]]:
+    return [
+        (name, bytes(value))
+        for name in (bytes(key) for key in headers.keys())
+        for value in headers.get_all(name.decode("ascii"))
+    ]
+
+
+def header_value(fields, name: bytes, default: bytes = b"") -> bytes:
+    for key, value in fields:
+        if key.lower() == name:
+            return value
+    return default
+
+
+def url_matches_origin(origin: Origin, url: str) -> bool:
+    parts = urlsplit(url)
+    if parts.username or parts.password or parts.fragment:
+        return False
+    if parts.scheme != origin.scheme or (parts.hostname or "").lower() != origin.host:
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return port == origin.port
+
+
 def retryable_error(exc: BaseException) -> bool:
     return type(exc).__name__ in {
         "TimeoutError",
@@ -196,6 +242,24 @@ def wreq_kwargs(profile: str) -> dict:
     return {"emulation": preset}
 
 
+def wreq_client_kwargs(profile, ca, timeout, connect_timeout=None, read_timeout=None):
+    from wreq import Policy
+
+    kwargs = {
+        "no_proxy": True, "redirect": Policy.none(),
+        "tls_verify": Path(ca) if ca else True,
+        "gzip": False, "brotli": False, "deflate": False, "zstd": False,
+        **wreq_kwargs(profile),
+    }
+    if timeout:
+        kwargs["timeout"] = timedelta(seconds=timeout)
+    if connect_timeout:
+        kwargs["connect_timeout"] = timedelta(seconds=connect_timeout)
+    if read_timeout:
+        kwargs["read_timeout"] = timedelta(seconds=read_timeout)
+    return kwargs
+
+
 async def fetch_curl(method, url, headers, body, profile, timeout, ca):
     from curl_cffi import CurlOpt
     from curl_cffi.requests import AsyncSession
@@ -213,26 +277,20 @@ async def fetch_curl(method, url, headers, body, profile, timeout, ca):
 
 
 async def fetch_wreq(method, url, headers, body, profile, timeout, ca):
-    from wreq import Client, HeaderMap, Method, Policy
+    from wreq import Client, HeaderMap, Method
 
     request_headers = HeaderMap()
     for name, value in headers:
         request_headers.append(name.decode("ascii"), value.decode("latin-1"))
-    async with Client(
-        no_proxy=True, redirect=Policy.none(),
-        tls_verify=Path(ca) if ca else True, timeout=timedelta(seconds=timeout),
-        gzip=False, brotli=False, deflate=False, zstd=False,
-        **wreq_kwargs(profile),
-    ) as client:
+    async with Client(**wreq_client_kwargs(profile, ca, timeout)) as client:
         async with client.request(
             getattr(Method, method), url, headers=request_headers, body=body,
         ) as response:
-            fields = [
-                (name, bytes(value))
-                for name in (bytes(key) for key in response.headers.keys())
-                for value in response.headers.get_all(name.decode("ascii"))
-            ]
-            return response.status.as_int(), fields, bytes(await response.bytes())
+            return (
+                response.status.as_int(),
+                header_fields(response.headers),
+                bytes(await response.bytes()),
+            )
 
 
 class ControlledEgress:
@@ -240,6 +298,10 @@ class ControlledEgress:
         self._mode = "local"
         self._origins: list[Origin] = []
         self._profile = ""
+        self._relay_server: asyncio.AbstractServer | None = None
+        self._relay_port = 0
+        self._relay_token = ""
+        self._relay_tasks: set[asyncio.Task] = set()
 
     def load(self, loader):
         loader.add_option("egress_mode", str, "local", "Egress mode: local or remote.")
@@ -248,8 +310,11 @@ class ControlledEgress:
         loader.add_option("egress_engine", str, "curl_cffi", "Egress engine: curl_cffi or wreq.")
         loader.add_option("egress_impersonate", str, "", "Client profile. Empty selects the engine default.")
         loader.add_option("egress_profile", str, "", "Alias for egress_impersonate.")
-        loader.add_option("egress_timeout", int, 20, "Origin request timeout in seconds.")
+        loader.add_option("egress_timeout", int, 20, "Total origin timeout in seconds. 0 disables it in streaming mode.")
+        loader.add_option("egress_connect_timeout", int, 10, "Origin connect timeout in seconds for streaming mode.")
+        loader.add_option("egress_read_timeout", int, 60, "Origin read timeout in seconds for streaming mode.")
         loader.add_option("egress_attempts", int, 1, "Origin request attempts (1-5).")
+        loader.add_option("egress_stream", bool, False, "Stream origin responses through a loopback relay.")
         loader.add_option("egress_ca", str, "", "PEM file for the origin's CA. Verification stays on.")
 
     def configure(self, updated):
@@ -257,8 +322,16 @@ class ControlledEgress:
         self._mode, self._origins = configured_origins(opts)
         if opts.connection_strategy != "lazy" or opts.upstream_cert:
             raise OptionsError("Egress requires connection_strategy=lazy and upstream_cert=false")
-        if opts.egress_engine not in {"curl_cffi", "wreq"} or opts.egress_timeout < 1:
-            raise OptionsError("Egress requires a known engine and a positive timeout")
+        if opts.egress_engine not in {"curl_cffi", "wreq"}:
+            raise OptionsError("Egress requires a known engine")
+        if opts.egress_timeout < 0:
+            raise OptionsError("egress_timeout must be zero or greater")
+        if not opts.egress_stream and opts.egress_timeout < 1:
+            raise OptionsError("Buffered egress requires a positive timeout")
+        if opts.egress_stream and opts.egress_engine != "wreq":
+            raise OptionsError("egress_stream requires egress_engine=wreq")
+        if opts.egress_connect_timeout < 1 or opts.egress_read_timeout < 1:
+            raise OptionsError("Egress streaming timeouts must be positive")
         if not 1 <= opts.egress_attempts <= 5:
             raise OptionsError("Egress attempts must be between 1 and 5")
         if opts.egress_ca and not Path(opts.egress_ca).is_file():
@@ -269,7 +342,248 @@ class ControlledEgress:
         if opts.egress_engine == "wreq" and self._profile:
             self._profile = canonical_wreq_profile(self._profile)
 
+    async def running(self) -> None:
+        if not ctx.options.egress_stream:
+            return
+        self._relay_token = secrets.token_urlsafe(32)
+        self._relay_server = await asyncio.start_server(
+            self._serve_relay, "127.0.0.1", 0, limit=RELAY_MAX_BODY,
+        )
+        self._relay_port = self._relay_server.sockets[0].getsockname()[1]
+        logging.info("Egress streaming relay listening on 127.0.0.1:%d", self._relay_port)
+
+    async def done(self) -> None:
+        server = self._relay_server
+        self._relay_server = None
+        if server is None:
+            return
+        server.close()
+        tasks = list(self._relay_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await server.wait_closed()
+
+    # mitmproxy cannot stream a synthetic addon response. The relay is a real
+    # HTTP server, so responseheaders can set stream=True and relay chunks.
+    async def _serve_relay(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._relay_tasks.add(task)
+        try:
+            await self._relay_one(reader, writer)
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        except Exception:
+            logging.exception("Egress streaming relay failed")
+        finally:
+            if task is not None:
+                self._relay_tasks.discard(task)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _relay_one(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # The addon sends Connection: close, so one connection carries one request.
+        conn = h11.Connection(h11.SERVER, max_incomplete_event_size=65536)
+        request = None
+        while request is None:
+            event = conn.next_event()
+            if event is h11.NEED_DATA:
+                data = await reader.read(65536)
+                if not data:
+                    return
+                conn.receive_data(data)
+            elif isinstance(event, h11.ConnectionClosed):
+                return
+            elif isinstance(event, h11.Request):
+                request = event
+            else:
+                return
+
+        token = header_value(request.headers, RELAY_TOKEN_HEADER.encode())
+        if not token or not secrets.compare_digest(token.decode("ascii", "replace"), self._relay_token):
+            await self._relay_error(writer, conn, 403, "relay_token", "Relay token rejected.\n")
+            return
+
+        raw_target = header_value(request.headers, RELAY_TARGET_HEADER.encode())
+        try:
+            target = base64.urlsafe_b64decode(raw_target + b"===").decode("utf-8")
+        except Exception:
+            await self._relay_error(writer, conn, 400, "bad_target", "Relay target is invalid.\n")
+            return
+        origin = next((item for item in self._origins if url_matches_origin(item, target)), None)
+        if origin is None:
+            await self._relay_error(writer, conn, 403, "origin_not_allowed", "Origin is outside configured egress origins.\n")
+            return
+        method = request.method.decode("ascii", "replace").upper()
+        from wreq import Method
+        if not hasattr(Method, method):
+            await self._relay_error(writer, conn, 400, "unsupported_method", "Egress method is not supported.\n")
+            return
+
+        if header_value(request.headers, b"expect", b"").lower() == b"100-continue":
+            writer.write(conn.send(h11.InformationalResponse(status_code=100, headers=[])))
+            await writer.drain()
+
+        body = bytearray()
+        while True:
+            event = conn.next_event()
+            if event is h11.NEED_DATA:
+                data = await reader.read(65536)
+                if not data:
+                    return
+                conn.receive_data(data)
+            elif isinstance(event, h11.Data):
+                body.extend(event.data)
+                if len(body) > RELAY_MAX_BODY:
+                    await self._relay_error(writer, conn, 413, "request_too_large", "Egress request body is too large.\n")
+                    return
+            elif isinstance(event, h11.EndOfMessage):
+                break
+            elif isinstance(event, h11.ConnectionClosed):
+                return
+            else:
+                return
+
+        from wreq import Client, HeaderMap
+
+        request_headers = HeaderMap()
+        for name, value in end_to_end(request.headers, RELAY_INTERNAL_HEADERS):
+            request_headers.append(name.decode("ascii"), value.decode("latin-1"))
+        opts = ctx.options
+        profile = self._profile or "Chrome131"
+        attempts = opts.egress_attempts
+        total = opts.egress_timeout or None
+        headers_sent = False
+
+        for attempt in range(1, attempts + 1):
+            response_started = False
+            try:
+                kwargs = wreq_client_kwargs(
+                    profile, opts.egress_ca, total,
+                    opts.egress_connect_timeout, opts.egress_read_timeout,
+                )
+                async with Client(**kwargs) as client:
+                    async with client.request(
+                        getattr(Method, method), target,
+                        headers=request_headers, body=bytes(body) or None,
+                    ) as response:
+                        response_started = True
+                        status = response.status.as_int()
+                        response_headers = end_to_end(header_fields(response.headers), RELAY_INTERNAL_HEADERS)
+                        response_headers.append(
+                            (RELAY_ATTEMPTS_HEADER.encode(), str(attempt).encode()),
+                        )
+                        writer.write(conn.send(h11.Response(status_code=status, headers=response_headers)))
+                        await writer.drain()
+                        headers_sent = True
+
+                        if method == "HEAD" or status == 304 or status == 204:
+                            writer.write(conn.send(h11.EndOfMessage()))
+                            await writer.drain()
+                            return
+
+                        async with response.stream() as streamer:
+                            async for chunk in streamer:
+                                # h11 owns chunk framing; do not write body bytes directly.
+                                if isinstance(chunk, memoryview):
+                                    writer.write(conn.send(h11.Data(data=bytes(chunk))))
+                                else:
+                                    try:
+                                        trailer_fields = header_fields(chunk)
+                                        if trailer_fields:
+                                            writer.write(conn.send(h11.Trailers(headers=trailer_fields)))
+                                    except h11.ProtocolError:
+                                        logging.warning("Egress relay dropped response trailers")
+                                await writer.drain()
+                        writer.write(conn.send(h11.EndOfMessage()))
+                        await writer.drain()
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                name = type(exc).__name__
+                if not response_started and attempt < attempts and retryable_error(exc):
+                    logging.warning(
+                        "Egress stream retry (%s): attempt %d/%d failed with %s",
+                        opts.egress_engine, attempt, attempts, name,
+                    )
+                    continue
+                if not headers_sent:
+                    logging.warning(
+                        "Egress stream failed (%s) after %d attempt(s): %s",
+                        opts.egress_engine, attempt, name,
+                    )
+                    await self._relay_error(
+                        writer, conn, 502, name,
+                        "Egress fetch failed. See mitmdump.log.\n", attempt,
+                    )
+                    return
+                logging.warning("Egress stream ended after headers with %s", name)
+                try:
+                    writer.write(conn.send(h11.Trailers(
+                        headers=[(RELAY_ERROR_HEADER.encode(), b"stream_truncated")],
+                    )))
+                    writer.write(conn.send(h11.EndOfMessage()))
+                    await writer.drain()
+                except Exception:
+                    pass
+                return
+
+    async def _relay_error(self, writer, conn, status: int, code: str, message: str, attempts: int = 0) -> None:
+        body = message.encode("utf-8")
+        headers = [
+            (b"content-type", b"text/plain; charset=utf-8"),
+            (b"content-length", str(len(body)).encode()),
+            (RELAY_ERROR_HEADER.encode(), code.encode()),
+        ]
+        if attempts:
+            headers.append((RELAY_ATTEMPTS_HEADER.encode(), str(attempts).encode()))
+        try:
+            writer.write(conn.send(h11.Response(status_code=status, headers=headers)))
+            writer.write(conn.send(h11.Data(data=body)))
+            writer.write(conn.send(h11.EndOfMessage()))
+            await writer.drain()
+        except (ConnectionError, h11.ProtocolError):
+            pass
+
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        if flow.response is None or flow.request is None or not flow.metadata.get("egress_stream"):
+            return
+        attempts = flow.response.headers.get(RELAY_ATTEMPTS_HEADER)
+        if attempts:
+            try:
+                flow.metadata["egress_attempts"] = int(attempts)
+            except ValueError:
+                pass
+        error = flow.response.headers.get(RELAY_ERROR_HEADER)
+        if error:
+            flow.metadata["egress_error"] = error
+        flow.response.headers.pop(RELAY_ATTEMPTS_HEADER, None)
+        flow.response.headers.pop(RELAY_ERROR_HEADER, None)
+        flow.request.headers.pop(RELAY_TARGET_HEADER, None)
+        flow.request.headers.pop(RELAY_TOKEN_HEADER, None)
+        flow.metadata["_egress_headers_sent"] = True
+        flow.response.stream = True
+
+    def error(self, flow: http.HTTPFlow) -> None:
+        if not flow.metadata.get("egress_stream") or flow.request is None:
+            return
+        for name in (RELAY_TARGET_HEADER, RELAY_TOKEN_HEADER):
+            flow.request.headers.pop(name, None)
+        if flow.metadata.get("_egress_headers_sent") and not flow.metadata.get("egress_error"):
+            flow.metadata["egress_error"] = "stream_truncated"
+
     def server_connect(self, data: ServerConnectionHookData) -> None:
+        # The loopback relay is the only permitted native connection.
+        if self._relay_port and data.server.address == ("127.0.0.1", self._relay_port):
+            return
         # Block native forwarding even for unmatched or non-HTTP flows.
         data.server.error = "Controlled egress does not allow native upstream connections"
 
@@ -285,14 +599,20 @@ class ControlledEgress:
             fetch, default = fetch_wreq, "Chrome131"
         profile = self._profile or default
         origin = next((item for item in self._origins if origin_matches(item, request)), None)
+        path = request.path or "/"
         flow.metadata.update(
             egress_mode=self._mode,
             egress_engine=engine,
             egress_impersonate=profile,
             egress_target=origin.base if origin else request_base(request),
             egress_timeout=opts.egress_timeout,
+            egress_connect_timeout=opts.egress_connect_timeout,
+            egress_read_timeout=opts.egress_read_timeout,
+            egress_stream_requested=opts.egress_stream,
+            egress_original_url=request.pretty_url,
+            egress_original_host=request.pretty_host,
+            egress_original_path=path,
         )
-        path = request.path or "/"
         if origin is None or not path.startswith("/"):
             flow.metadata["egress_error"] = "origin_not_allowed"
             logging.warning("Egress blocked origin: %s", request.pretty_host)
@@ -305,6 +625,21 @@ class ControlledEgress:
         if request.raw_content is None:
             flow.metadata["egress_error"] = "request_not_buffered"
             flow.response = http.Response.make(400, b"Egress requires a buffered request\n")
+            return
+
+        if opts.egress_stream:
+            if self._relay_server is None or not self._relay_port:
+                flow.metadata["egress_error"] = "stream_relay_unavailable"
+                flow.response = http.Response.make(502, b"Egress streaming relay is not running.\n")
+                return
+            flow.metadata["egress_stream"] = True
+            encoded = base64.urlsafe_b64encode((origin.base + path).encode("utf-8")).decode("ascii")
+            request.headers[RELAY_TARGET_HEADER] = encoded
+            request.headers[RELAY_TOKEN_HEADER] = self._relay_token
+            request.scheme = "http"
+            request.host = "127.0.0.1"
+            request.port = self._relay_port
+            request.headers["connection"] = "close"
             return
 
         attempts = opts.egress_attempts

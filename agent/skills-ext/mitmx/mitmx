@@ -93,8 +93,10 @@ def _length(headers, raw):
             return int(value)
     except Exception:
         pass
+    if raw is None:
+        return None
     try:
-        return len(raw or b"")
+        return len(raw)
     except Exception:
         return None
 
@@ -104,6 +106,11 @@ def _egress(flow: http.HTTPFlow):
         for key, value in flow.metadata.items()
         if key.startswith("egress_")
     }
+
+
+def _original(flow: http.HTTPFlow, field, default):
+    return flow.metadata.get(f"egress_original_{field}", default)
+
 
 def request(flow: http.HTTPFlow):
     req = flow.request
@@ -119,6 +126,24 @@ def request(flow: http.HTTPFlow):
         "request_bytes": _length(req.headers, req.raw_content),
     })
 
+def responseheaders(flow: http.HTTPFlow):
+    if flow.response is None or not flow.metadata.get("egress_stream"):
+        return
+    req = flow.request
+    res = flow.response
+    flow.metadata["jsonl_response_start"] = time.time()
+    _write({
+        "event": "response_start",
+        "id": flow.id,
+        "method": req.method,
+        "url": _original(flow, "url", req.pretty_url),
+        "host": _original(flow, "host", req.pretty_host),
+        "path": _original(flow, "path", req.path),
+        "status_code": res.status_code,
+        "content_type": res.headers.get("content-type"),
+    })
+
+
 def response(flow: http.HTTPFlow):
     if flow.response is None:
         return
@@ -128,14 +153,21 @@ def response(flow: http.HTTPFlow):
         "event": "response",
         "id": flow.id,
         "method": req.method,
-        "url": req.pretty_url,
-        "host": req.pretty_host,
-        "path": req.path,
+        "url": _original(flow, "url", req.pretty_url),
+        "host": _original(flow, "host", req.pretty_host),
+        "path": _original(flow, "path", req.path),
         "status_code": res.status_code,
         "reason": res.reason,
         "content_type": res.headers.get("content-type"),
         "response_bytes": _length(res.headers, res.raw_content),
     }
+    started = flow.metadata.get("jsonl_response_start")
+    if started is not None:
+        event["streamed"] = True
+        event["duration_ms"] = round((time.time() - started) * 1000)
+        req_start = getattr(req, "timestamp_start", None)
+        if req_start:
+            event["time_to_first_byte_ms"] = round((started - req_start) * 1000)
     egress = _egress(flow)
     if egress:
         event["egress"] = egress
@@ -144,12 +176,18 @@ def response(flow: http.HTTPFlow):
 def error(flow: http.HTTPFlow):
     if flow.error is None:
         return
+    request = flow.request
     event = {
         "event": "error",
         "id": flow.id,
-        "url": flow.request.pretty_url if flow.request else None,
+        "url": _original(flow, "url", request.pretty_url) if request else None,
+        "host": _original(flow, "host", request.pretty_host) if request else None,
+        "path": _original(flow, "path", request.path) if request else None,
         "error": str(flow.error),
     }
+    if flow.metadata.get("egress_stream") and flow.metadata.get("jsonl_response_start"):
+        event["streamed"] = True
+        event["stream_truncated"] = True
     egress = _egress(flow)
     if egress:
         event["egress"] = egress
