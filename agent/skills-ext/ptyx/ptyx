@@ -962,7 +962,16 @@ def cmd_expect(args: argparse.Namespace) -> int:
     last_text = ""
     while time.time() < deadline:
         response = send_request(session_dir, {"op": "read", "tail_chars": 200000, "screen": True}, timeout=3)
-        last_text = (response.get("screen", "") + "\n" + response.get("text", "")).strip()
+        if args.screen_only:
+            screen = response.get("screen")
+            if screen is None:
+                raise PtyxError(
+                    f"screen model unavailable ({response.get('screen_error')}); "
+                    "cannot use --screen-only"
+                )
+            last_text = str(screen).strip()
+        else:
+            last_text = (str(response.get("screen") or "") + "\n" + response.get("text", "")).strip()
         if (pattern in last_text) if args.fixed else (regex.search(last_text) is not None):  # type: ignore[union-attr]
             if args.print_match:
                 match = pattern if args.fixed else regex.search(last_text).group(0)  # type: ignore[union-attr]
@@ -972,6 +981,45 @@ def cmd_expect(args: argparse.Namespace) -> int:
             break
         time.sleep(0.1)
     raise PtyxError(f"pattern not seen within {args.timeout}s: {pattern!r}. Last output tail:\n{last_text[-2000:]}")
+
+
+def cmd_wait_idle(args: argparse.Namespace) -> int:
+    if args.quiet_ms < 100:
+        raise PtyxError("--quiet-ms must be at least 100")
+    session_dir = resolve_session_dir(args.session)
+    deadline = time.time() + args.timeout
+    quiet_s = args.quiet_ms / 1000
+    baseline = None
+    last_signature = None
+    stable_since = None
+    changed = False
+    last_text = ""
+    while time.time() < deadline:
+        response = send_request(session_dir, {"op": "read", "tail_chars": 200000, "screen": True}, timeout=3)
+        screen = response.get("screen")
+        if screen is not None:
+            signature = "screen\0" + str(screen)
+            last_text = str(screen)
+        else:
+            text = str(response.get("text", ""))
+            signature = "text\0" + text[-2000:]
+            last_text = text
+        now = time.time()
+        if baseline is None:
+            baseline = signature
+            stable_since = now
+        elif signature != baseline:
+            changed = True
+        if changed:
+            if signature != last_signature:
+                last_signature = signature
+                stable_since = now
+            elif stable_since is not None and now - stable_since >= quiet_s:
+                return 0
+        if not response.get("target_running") and response.get("status") in {"exited", "killed", "failed"}:
+            return 0
+        time.sleep(0.1)
+    raise PtyxError(f"session did not become idle within {args.timeout}s. Last output tail:\n{last_text[-2000:]}")
 
 
 def cmd_resize(args: argparse.Namespace) -> int:
@@ -1085,8 +1133,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("pattern")
     p.add_argument("--timeout", type=float, default=10)
     p.add_argument("--fixed", action="store_true", help="treat pattern as a literal string")
+    p.add_argument("--screen-only", action="store_true", help="match only the current screen model")
     p.add_argument("--print-match", action="store_true")
     p.set_defaults(func=cmd_expect)
+
+    p = sub.add_parser("wait-idle", help="wait until the screen or output stops changing")
+    p.add_argument("session")
+    p.add_argument("--timeout", type=float, default=120)
+    p.add_argument("--quiet-ms", type=int, default=500, help="required stable period in milliseconds")
+    p.set_defaults(func=cmd_wait_idle)
 
     p = sub.add_parser("resize", help="resize a session PTY")
     p.add_argument("session")

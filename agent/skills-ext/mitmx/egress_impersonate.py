@@ -51,6 +51,12 @@ BUN_CURVES = "X25519MLKEM768:X25519:P-256:P-384"
 Origin = namedtuple("Origin", "scheme host port base")
 
 
+def request_base(request: http.Request) -> str:
+    default_port = 443 if request.scheme == "https" else 80
+    suffix = "" if request.port == default_port else f":{request.port}"
+    return f"{request.scheme}://{request.pretty_host}{suffix}"
+
+
 def origin_matches(origin: Origin, request: http.Request) -> bool:
     return (
         request.scheme == origin.scheme
@@ -126,6 +132,17 @@ def end_to_end(fields, extra=()):
         if name.lower() == b"connection":
             blocked.update(token.strip().lower() for token in value.split(b","))
     return [(k, v) for k, v in fields if k.lower() not in blocked]
+
+
+def retryable_error(exc: BaseException) -> bool:
+    return type(exc).__name__ in {
+        "TimeoutError",
+        "ConnectionError",
+        "ConnectionResetError",
+        "Timeout",
+        "ReadTimeout",
+        "ConnectTimeout",
+    }
 
 
 def configured_profile(opts) -> str:
@@ -232,6 +249,7 @@ class ControlledEgress:
         loader.add_option("egress_impersonate", str, "", "Client profile. Empty selects the engine default.")
         loader.add_option("egress_profile", str, "", "Alias for egress_impersonate.")
         loader.add_option("egress_timeout", int, 20, "Origin request timeout in seconds.")
+        loader.add_option("egress_attempts", int, 1, "Origin request attempts (1-5).")
         loader.add_option("egress_ca", str, "", "PEM file for the origin's CA. Verification stays on.")
 
     def configure(self, updated):
@@ -241,6 +259,8 @@ class ControlledEgress:
             raise OptionsError("Egress requires connection_strategy=lazy and upstream_cert=false")
         if opts.egress_engine not in {"curl_cffi", "wreq"} or opts.egress_timeout < 1:
             raise OptionsError("Egress requires a known engine and a positive timeout")
+        if not 1 <= opts.egress_attempts <= 5:
+            raise OptionsError("Egress attempts must be between 1 and 5")
         if opts.egress_ca and not Path(opts.egress_ca).is_file():
             raise OptionsError(f"egress_ca is not a file: {opts.egress_ca}")
         self._profile = configured_profile(opts)
@@ -257,18 +277,6 @@ class ControlledEgress:
         if flow.response is not None:
             return
         request = flow.request
-        origin = next((item for item in self._origins if origin_matches(item, request)), None)
-        path = request.path or "/"
-        if origin is None or not path.startswith("/"):
-            flow.response = http.Response.make(403, b"Destination is outside configured egress origins\n")
-            return
-        if request.headers.get("upgrade") or request.method == "CONNECT":
-            flow.response = http.Response.make(400, b"Egress does not support protocol upgrades\n")
-            return
-        if request.raw_content is None:
-            flow.response = http.Response.make(400, b"Egress requires a buffered request\n")
-            return
-
         opts = ctx.options
         engine = opts.egress_engine
         if engine == "curl_cffi":
@@ -276,18 +284,55 @@ class ControlledEgress:
         else:
             fetch, default = fetch_wreq, "Chrome131"
         profile = self._profile or default
+        origin = next((item for item in self._origins if origin_matches(item, request)), None)
         flow.metadata.update(
             egress_mode=self._mode,
             egress_engine=engine,
             egress_impersonate=profile,
-            egress_target=origin.base,
+            egress_target=origin.base if origin else request_base(request),
+            egress_timeout=opts.egress_timeout,
         )
-        try:
-            status, headers, body = await fetch(
-                request.method, origin.base + path,
-                end_to_end(request.headers.fields), request.raw_content or None,
-                profile, opts.egress_timeout, opts.egress_ca,
-            )
+        path = request.path or "/"
+        if origin is None or not path.startswith("/"):
+            flow.metadata["egress_error"] = "origin_not_allowed"
+            logging.warning("Egress blocked origin: %s", request.pretty_host)
+            flow.response = http.Response.make(403, b"Destination is outside configured egress origins\n")
+            return
+        if request.headers.get("upgrade") or request.method == "CONNECT":
+            flow.metadata["egress_error"] = "unsupported_upgrade"
+            flow.response = http.Response.make(400, b"Egress does not support protocol upgrades\n")
+            return
+        if request.raw_content is None:
+            flow.metadata["egress_error"] = "request_not_buffered"
+            flow.response = http.Response.make(400, b"Egress requires a buffered request\n")
+            return
+
+        attempts = opts.egress_attempts
+        for attempt in range(1, attempts + 1):
+            try:
+                status, headers, body = await fetch(
+                    request.method, origin.base + path,
+                    end_to_end(request.headers.fields), request.raw_content or None,
+                    profile, opts.egress_timeout, opts.egress_ca,
+                )
+            except Exception as exc:
+                name = type(exc).__name__
+                if attempt < attempts and retryable_error(exc):
+                    logging.warning(
+                        "Egress fetch retry (%s): attempt %d/%d failed with %s",
+                        engine, attempt, attempts, name,
+                    )
+                    continue
+                logging.warning(
+                    "Egress fetch failed (%s) after %d attempt(s): %s",
+                    engine, attempt, name,
+                )
+                flow.metadata["egress_error"] = name
+                flow.metadata["egress_attempts"] = attempt
+                flow.response = http.Response.make(502, b"Egress fetch failed. See mitmdump.log.\n")
+                return
+
+            flow.metadata["egress_attempts"] = attempt
             response = http.Response.make(status, body)
             response.headers = http.Headers(end_to_end(headers, {b"content-length"}))
             if request.method == "HEAD" or status == 304:
@@ -297,11 +342,7 @@ class ControlledEgress:
             elif status >= 200 and status != 204:
                 response.headers["content-length"] = str(len(body))
             flow.response = response
-        except Exception as exc:
-            name = type(exc).__name__
-            logging.warning("Egress fetch failed (%s): %s", engine, name)
-            flow.metadata["egress_error"] = name
-            flow.response = http.Response.make(502, b"Egress fetch failed. See mitmdump.log.\n")
+            return
 
 
 addons = [ControlledEgress()]

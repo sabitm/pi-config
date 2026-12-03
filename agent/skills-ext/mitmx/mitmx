@@ -98,6 +98,13 @@ def _length(headers, raw):
     except Exception:
         return None
 
+def _egress(flow: http.HTTPFlow):
+    return {
+        key[len("egress_"):]: value
+        for key, value in flow.metadata.items()
+        if key.startswith("egress_")
+    }
+
 def request(flow: http.HTTPFlow):
     req = flow.request
     _write({
@@ -117,7 +124,7 @@ def response(flow: http.HTTPFlow):
         return
     res = flow.response
     req = flow.request
-    _write({
+    event = {
         "event": "response",
         "id": flow.id,
         "method": req.method,
@@ -128,17 +135,25 @@ def response(flow: http.HTTPFlow):
         "reason": res.reason,
         "content_type": res.headers.get("content-type"),
         "response_bytes": _length(res.headers, res.raw_content),
-    })
+    }
+    egress = _egress(flow)
+    if egress:
+        event["egress"] = egress
+    _write(event)
 
 def error(flow: http.HTTPFlow):
     if flow.error is None:
         return
-    _write({
+    event = {
         "event": "error",
         "id": flow.id,
         "url": flow.request.pretty_url if flow.request else None,
         "error": str(flow.error),
-    })
+    }
+    egress = _egress(flow)
+    if egress:
+        event["egress"] = egress
+    _write(event)
 '''
 
 

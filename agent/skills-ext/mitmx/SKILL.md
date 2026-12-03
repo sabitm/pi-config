@@ -67,28 +67,32 @@ For HTTPS, add `--set "egress_ca=$origin_ca"` before `--` and point `origin_ca` 
 
 ### Remote origin
 
-Remote mode requires HTTPS and an exact list of full origins. Add every host and port that the target uses. This example forwards only to two OpenCode origins:
+Remote mode requires HTTPS and an exact list of full origins. Add every host and port that the target uses. Set the list to the origins of the service under test:
 
 ```sh
 "$mitmx" run --name remote-egress -s "$addon" \
   --set connection_strategy=lazy --set upstream_cert=false \
   --set egress_mode=remote \
-  --set 'egress_origins=https://opencode.ai,https://models.opencode.ai' \
+  --set 'egress_origins=https://api.example.com,https://auth.example.com' \
   --set egress_engine=wreq --set egress_impersonate=bun -- \
-  curl --noproxy '' --max-time 30 https://opencode.ai/
+  curl --noproxy '' --max-time 30 https://api.example.com/
 ```
 
-For `curl_cffi`, set `egress_engine=curl_cffi` and select a profile with `egress_impersonate` (default `chrome`). For `wreq`, select a profile with `egress_impersonate` (default `Chrome131`; use `bun` for OpenCode). The `egress_profile` option is an alias. Use `egress_timeout` to change the origin timeout in seconds. Omit `egress_ca` for public origins unless they use a private certificate authority. `egress_origin` remains a single-origin alias for local mode only.
+For `curl_cffi`, set `egress_engine=curl_cffi` and select a profile with `egress_impersonate` (default `chrome`). For `wreq`, select a profile with `egress_impersonate` (default `Chrome131`; use `bun` for clients that require a Bun TLS profile). The `egress_profile` option is an alias. `egress_timeout` sets the per-attempt timeout in seconds. `egress_attempts` sets 1-5 attempts and retries only timeout or connection errors; each retry can duplicate a request. Omit `egress_ca` for public origins unless they use a private certificate authority. `egress_origin` remains a single-origin alias for local mode only.
 
 Remote mode forwards the client's request headers, including credentials, to the listed origins. Keep the list narrow. Do not use a normal account, production database, or private traffic for a test.
 
-Look for `egress_mode`, `egress_engine`, `egress_impersonate`, and `egress_target` in `flows.mitm` metadata. A failed fetch returns `502`. Check `egress_error` in the flow metadata and `mitmdump.log`. The addon buffers requests and responses and does not support protocol upgrades. Use plain `mitmx` for incremental streaming or WebSocket tests.
+Look for `egress_mode`, `egress_engine`, `egress_impersonate`, `egress_target`, `egress_timeout`, and `egress_attempts` in `flows.mitm` metadata. A blocked origin returns 403 with `egress_error=origin_not_allowed`; a failed fetch returns 502. Check `egress_error` in the flow metadata and `mitmdump.log`. The addon buffers requests and responses and does not support protocol upgrades. Use plain `mitmx` for incremental streaming or WebSocket tests.
+
+## Program recipes
+
+- [OpenCode](programs/opencode.md): egress profile, required origins, and capture fields.
 
 ## Read the capture
 
 With `run`, find the files under `$XDG_STATE_HOME/mitmx/sessions/<name>/`. With `serve`, use the paths in the readiness JSON. Use a fresh session name for each run to avoid mixing events.
 
-- `flows.jsonl`: Match `request`, `response`, and `error` events by `id`. Request events carry method, host, path, and request bytes. Response events add status code, content type, and response bytes. `response_bytes` uses the `content-length` header when present; otherwise it uses the captured body length. This file includes URLs and query strings. It does not include bodies or arbitrary headers.
+- `flows.jsonl`: Match `request`, `response`, and `error` events by `id`. Request events carry method, host, path, and request bytes. Response events add status code, content type, and response bytes. `response_bytes` uses the `content-length` header when present; otherwise it uses the captured body length. When egress is active, response and error events include a nested `egress` object with mode, engine, impersonate, target, timeout, attempts, and error. This file includes URLs and query strings. It does not include bodies or arbitrary headers.
 - `flows.mitm`: Open locally with mitmproxy tooling when you need headers or bodies. This file can contain credentials and private payloads.
 - `mitmdump.log`: Check for proxy startup, connection, or TLS errors. If JSONL is empty, verify the client used the proxy and did not take a loopback bypass. A response event may not appear until the response finishes.
 
