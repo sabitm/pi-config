@@ -30,6 +30,7 @@ Reuse the same `XDG_STATE_HOME` and session name across shell calls. `open` prin
 ```sh
 "$chromex" snapshot "$name"
 "$chromex" click "$name" e3
+"$chromex" click-at "$name" 500 390
 "$chromex" fill "$name" e4 "Ada"
 "$chromex" press "$name" Enter --ref e4
 "$chromex" wait "$name" --text "Welcome" --timeout 10
@@ -37,6 +38,7 @@ Reuse the same `XDG_STATE_HOME` and session name across shell calls. `open` prin
 ```
 
 - `snapshot` uses the accessibility tree. Refs such as `e3` are valid only for the latest snapshot and tab. Use `--max-chars` or `--max-nodes` to limit a large page.
+- Use `click-at` when `snapshot` cannot reach an element, such as a cross-origin iframe or a canvas. Coordinates are viewport CSS pixels. Take a normal screenshot, not `--full-page`, immediately before the click. The command does not verify which element receives the click, and animated layouts make coordinates unreliable.
 - After navigation or a large DOM change, run `snapshot` again. A stale ref returns an error.
 - Use `text` to read long page content. Use `snapshot` when you need to act.
 - `fill` replaces an input value. `type` appends text, or replaces it with `--clear`. `--submit` sends Enter after typing.
@@ -110,7 +112,7 @@ Use `--mitmx` when you need captured traffic or local mocks.
 
 ## Limits
 
-- The accessibility snapshot covers the main frame. Cross-origin iframes and closed shadow roots are not supported.
+- The accessibility snapshot covers the main frame. Cross-origin iframes and closed shadow roots cannot be inspected. Use `click-at` with viewport coordinates when a coordinate click is sufficient.
 - Downloads, file uploads, PDF generation, and JavaScript dialogs are not supported.
 - Headless Chrome can be blocked by some sites. Retry with `--headed` if needed.
 - This skill does not bypass CAPTCHAs, anti-bot systems, or access controls.

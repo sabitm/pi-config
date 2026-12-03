@@ -577,33 +577,19 @@ async function callOn(cdp, sessionId, objectId, functionDeclaration, args = [], 
   return response.result ? response.result.value : undefined;
 }
 
-async function clickRef(cdp, sessionId, session, targetId, ref, options) {
-  const objectId = await resolveRef(cdp, sessionId, session, targetId, ref);
-  const rect = await callOn(
-    cdp,
-    sessionId,
-    objectId,
-    `function () {
-      return new Promise((resolve) => {
-        this.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          const box = this.getBoundingClientRect();
-          resolve({
-            x: box.left + box.width / 2,
-            y: box.top + box.height / 2,
-            width: box.width,
-            height: box.height,
-          });
-        }));
-      });
-    }`
-  );
-  if (!rect || rect.width < 1 || rect.height < 1) {
-    throw new CliError(`ref ${ref} has no clickable size; run snapshot again`);
+async function clickPoint(cdp, sessionId, x, y, options) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new CliError("click coordinates must be finite numbers");
   }
   const viewport = await pageEval(cdp, sessionId, "({width: innerWidth, height: innerHeight})");
-  const x = Math.min(Math.max(rect.x, 0), Math.max(viewport.width - 1, 0));
-  const y = Math.min(Math.max(rect.y, 0), Math.max(viewport.height - 1, 0));
+  if (!viewport || !Number.isFinite(viewport.width) || !Number.isFinite(viewport.height)) {
+    throw new CliError("cannot read the page viewport");
+  }
+  if (x < 0 || y < 0 || x >= viewport.width || y >= viewport.height) {
+    throw new CliError(
+      `click point outside viewport: ${x},${y} (${viewport.width}x${viewport.height})`
+    );
+  }
   const button = options.button || "left";
   const count = options.count == null ? 1 : Number(options.count);
   if (!["left", "right", "middle"].includes(button)) {
@@ -639,7 +625,38 @@ async function clickRef(cdp, sessionId, session, targetId, ref, options) {
     }, sessionId);
   }
   await sleep(100);
-  return { ref, button, count, x, y };
+  return { button, count, x, y };
+}
+
+async function clickRef(cdp, sessionId, session, targetId, ref, options) {
+  const objectId = await resolveRef(cdp, sessionId, session, targetId, ref);
+  const rect = await callOn(
+    cdp,
+    sessionId,
+    objectId,
+    `function () {
+      return new Promise((resolve) => {
+        this.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          const box = this.getBoundingClientRect();
+          resolve({
+            x: box.left + box.width / 2,
+            y: box.top + box.height / 2,
+            width: box.width,
+            height: box.height,
+          });
+        }));
+      });
+    }`
+  );
+  if (!rect || rect.width < 1 || rect.height < 1) {
+    throw new CliError(`ref ${ref} has no clickable size; run snapshot again`);
+  }
+  const viewport = await pageEval(cdp, sessionId, "({width: innerWidth, height: innerHeight})");
+  const x = Math.min(Math.max(rect.x, 0), Math.max(viewport.width - 1, 0));
+  const y = Math.min(Math.max(rect.y, 0), Math.max(viewport.height - 1, 0));
+  const result = await clickPoint(cdp, sessionId, x, y, options);
+  return { ref, ...result };
 }
 
 async function fillRef(cdp, sessionId, session, targetId, ref, text) {
@@ -1585,6 +1602,26 @@ async function clickPage(options, rest) {
   });
 }
 
+async function clickAtPage(options, rest) {
+  const name = sessionNameFrom(options, rest);
+  const rawX = rest[1] !== undefined ? rest[1] : options.x;
+  const rawY = rest[2] !== undefined ? rest[2] : options.y;
+  const x = floatOption(rawX, NaN, "X");
+  const y = floatOption(rawY, NaN, "Y");
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new CliError("click-at requires X and Y viewport coordinates");
+  }
+  const session = readSession(name);
+  if (!isOwnChrome(session)) throw new CliError(`session ${name} is not running`);
+  return withPage(session, options, async (cdp, sessionId) => {
+    const result = await clickPoint(cdp, sessionId, x, y, {
+      button: options.button || "left",
+      count: options.count,
+    });
+    return { action: "click-at", ...result };
+  });
+}
+
 async function fillPage(options, rest) {
   const name = sessionNameFrom(options, rest);
   const ref = rest[1];
@@ -1950,6 +1987,7 @@ Usage:
   chromex snapshot NAME [--max-chars N] [--max-nodes N]
   chromex text NAME [--ref REF] [--max-chars N]
   chromex click NAME REF [--button left|right|middle] [--count N]
+  chromex click-at NAME X Y [--button left|right|middle] [--count N]
   chromex fill NAME REF TEXT
   chromex type NAME REF TEXT [--clear] [--submit]
   chromex press NAME KEY [--ref REF]
@@ -1994,6 +2032,8 @@ const CLI_OPTIONS = {
   "idle-ms": { type: "string" },
   button: { type: "string" },
   count: { type: "string" },
+  x: { type: "string" },
+  y: { type: "string" },
   clear: { type: "boolean" },
   submit: { type: "boolean" },
   new: { type: "boolean" },
@@ -2050,6 +2090,9 @@ async function main() {
       return 0;
     case "click":
       outputJson(await clickPage(options, rest));
+      return 0;
+    case "click-at":
+      outputJson(await clickAtPage(options, rest));
       return 0;
     case "fill":
       outputJson(await fillPage(options, rest));
