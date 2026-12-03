@@ -7,7 +7,9 @@ umask 077
 work=$(mktemp -d /tmp/mitmx-opencode.XXXXXXXX)
 export XDG_STATE_HOME="$work/state"
 export MITMX_CONFDIR="$work/ca"
-mkdir -p "$work/project"
+mkdir -p "$work/project" "$work/data"
+cp -a ~/.local/share/opencode "$work/data/opencode"
+export XDG_DATA_HOME="$work/data"
 
 ptyx="$PWD/.pi/skills/ptyx/ptyx"
 mitmx="$PWD/.pi/skills/mitmx/mitmx"
@@ -22,7 +24,10 @@ addon="$PWD/.pi/skills/mitmx/egress_impersonate.py"
   --mitmx-set 'egress_origins=https://opencode.ai,https://models.opencode.ai' \
   --mitmx-set egress_engine=wreq \
   --mitmx-set egress_impersonate=bun \
-  --mitmx-set egress_timeout=20 \
+  --mitmx-set egress_stream=true \
+  --mitmx-set egress_timeout=0 \
+  --mitmx-set egress_connect_timeout=10 \
+  --mitmx-set egress_read_timeout=60 \
   --mitmx-set egress_attempts=2 \
   -- opencode --standalone
 ```
@@ -54,8 +59,14 @@ finishes before the first poll, and it can return during a static waiting screen
 "$ptyx" wait-idle opencode-tui --timeout 180 --quiet-ms 800
 ```
 
-The egress addon buffers responses. The TUI shows no partial text; wait for the
-complete response.
+The egress addon streams responses, so the TUI can render partial text. The
+final answer can appear before the model has finished all reasoning output.
+`expect --screen-only` for the answer is still the reliable wait. Use
+`read --screen` while the TUI is busy when you need to prove incremental output.
+
+If you need full response bodies, use buffered mode instead of streaming. Do not
+enable `store_streamed_bodies` for a long TUI session; it stores the stream in
+memory.
 
 ## Model selection
 
@@ -77,10 +88,25 @@ to confirm the command palette entry.
 
 ## Isolation
 
-`XDG_STATE_HOME` does not isolate OpenCode sessions or logs. OpenCode also
-writes under `XDG_DATA_HOME`. Set `XDG_DATA_HOME` for full isolation, and keep or
-copy authentication into the temporary data directory. Do not put credentials
-in `--env`; `launch.json` records explicit environment values.
+`XDG_STATE_HOME` does not isolate OpenCode sessions, logs, or account state.
+OpenCode also writes under `XDG_DATA_HOME`. Set both variables for isolation.
+
+Copy the complete OpenCode data directory into the temporary profile:
+
+```sh
+mkdir -p "$work/data"
+cp -a ~/.local/share/opencode "$work/data/opencode"
+export XDG_DATA_HOME="$work/data"
+export XDG_STATE_HOME="$work/state"
+```
+
+Copy the whole directory, including `opencode.db`. Do not copy only `auth.json`
+and `account.json`: OpenCode then falls back to `Authorization: Bearer public`
+without `x-opencode-org-id`, and free models return 429. The database contains
+sessions and account state, so treat the copied profile as secret.
+
+Do not put credentials in `--env`; `launch.json` records explicit environment
+values.
 
 ## Capture
 

@@ -15,7 +15,10 @@ addon="$PWD/.pi/skills/mitmx/egress_impersonate.py"
   --set 'egress_origins=https://opencode.ai,https://models.opencode.ai' \
   --set egress_engine=wreq \
   --set egress_impersonate=bun \
-  --set egress_timeout=20 \
+  --set egress_stream=true \
+  --set egress_timeout=0 \
+  --set egress_connect_timeout=10 \
+  --set egress_read_timeout=60 \
   --set egress_attempts=2
 ```
 
@@ -23,11 +26,13 @@ addon="$PWD/.pi/skills/mitmx/egress_impersonate.py"
   `models.opencode.ai` for its model catalog. That response can be several
   megabytes. The `opencode run` CLI may use only `opencode.ai`.
 - `connection_strategy=lazy` and `upstream_cert=false` are required by the addon.
-- `egress_attempts=2` retries one timeout or connection error before the client
-  sees a 502. A retry can duplicate a request. Use 1 for paid traffic.
-- A 20-second per-attempt timeout with one retry was faster than a 60-second
-  timeout for TUI free models. A long timeout can stall the TUI before its own
-  retry.
+- `egress_attempts=2` retries one timeout or connection error before response
+  headers are sent. A retry can duplicate a request. Use 1 for paid traffic.
+- Streaming keeps the TUI responsive. `egress_timeout=0` disables the total cap;
+  `egress_read_timeout=60` limits the wait between chunks. A total cap greater
+  than zero remains a hard limit.
+- Without streaming, a long buffered timeout can stall the TUI before its own
+  retry. Streaming also avoids holding the model catalog and SSE bodies in memory.
 - Remote mode forwards request headers, including credentials, only to the
   listed origins.
 
@@ -58,16 +63,34 @@ retries with another model. The main chat uses the selected model.
   "engine": "wreq",
   "impersonate": "bun",
   "target": "https://opencode.ai",
-  "timeout": 20,
+  "timeout": 0,
+  "connect_timeout": 10,
+  "read_timeout": 60,
+  "stream": true,
   "attempts": 1
 }
 ```
 
 A blocked origin returns 403 with `error` set to `origin_not_allowed`. A failed
-fetch returns 502 and records the exception name. Check `mitmdump.log` for retry
+fetch returns 502 and records the exception name. A failure after response headers
+has `streamed=true` and `stream_truncated=true`. Check `mitmdump.log` for retry
 and block messages.
 
-The addon buffers responses. This keeps full bodies for capture, but it prevents
-incremental SSE rendering. Do not use it to test token streaming.
+Streaming mode does not store response bodies by default. Use JSONL for timing
+and headers, and the model catalog still loads correctly. If you need full
+bodies, use buffered mode instead of enabling `store_streamed_bodies` for a long
+TUI session.
+
+## Authentication check
+
+If a free model returns 429 with `FreeUsageLimitError`, inspect the request in
+`flows.mitm`. `Authorization: Bearer public` with no `x-opencode-org-id` means
+the profile did not load the OpenCode account state. Copy the complete
+`~/.local/share/opencode` directory, including `opencode.db`, instead of only
+`auth.json` and `account.json`.
+
+A valid account request carries an `st_...` bearer token and
+`x-opencode-org-id`. With that profile, the wreq/bun streaming egress returns
+200 for free models.
 
 For the TUI launch recipe, see [ptyx OpenCode](../../ptyx/programs/opencode.md).

@@ -78,11 +78,30 @@ Remote mode requires HTTPS and an exact list of full origins. Add every host and
   curl --noproxy '' --max-time 30 https://api.example.com/
 ```
 
-For `curl_cffi`, set `egress_engine=curl_cffi` and select a profile with `egress_impersonate` (default `chrome`). For `wreq`, select a profile with `egress_impersonate` (default `Chrome131`; use `bun` for clients that require a Bun TLS profile). The `egress_profile` option is an alias. `egress_timeout` sets the per-attempt timeout in seconds. `egress_attempts` sets 1-5 attempts and retries only timeout or connection errors; each retry can duplicate a request. Omit `egress_ca` for public origins unless they use a private certificate authority. `egress_origin` remains a single-origin alias for local mode only.
+For `curl_cffi`, set `egress_engine=curl_cffi` and select a profile with `egress_impersonate` (default `chrome`). For `wreq`, select a profile with `egress_impersonate` (default `Chrome131`; use `bun` for clients that require a Bun TLS profile). The `egress_profile` option is an alias. `egress_timeout` sets the total per-attempt timeout in seconds. `egress_attempts` sets 1-5 attempts and retries only timeout or connection errors before response headers are sent; each retry can duplicate a request. Omit `egress_ca` for public origins unless they use a private certificate authority. `egress_origin` remains a single-origin alias for local mode only.
 
 Remote mode forwards the client's request headers, including credentials, to the listed origins. Keep the list narrow. Do not use a normal account, production database, or private traffic for a test.
 
-Look for `egress_mode`, `egress_engine`, `egress_impersonate`, `egress_target`, `egress_timeout`, and `egress_attempts` in `flows.mitm` metadata. A blocked origin returns 403 with `egress_error=origin_not_allowed`; a failed fetch returns 502. Check `egress_error` in the flow metadata and `mitmdump.log`. The addon buffers requests and responses and does not support protocol upgrades. Use plain `mitmx` for incremental streaming or WebSocket tests.
+### Streaming
+
+Buffered mode is the default. It stores complete response bodies and does not deliver them until the origin finishes. For SSE, token streams, or long responses, enable streaming. The addon then uses a loopback relay and the wreq streaming API. Chunks reach the client as the origin sends them.
+
+Add these settings to the local or remote command:
+
+```sh
+--set egress_stream=true --set egress_timeout=0 --set egress_connect_timeout=10 --set egress_read_timeout=60
+```
+
+- `egress_stream` requires `egress_engine=wreq`.
+- In streaming mode, `egress_timeout=0` disables the total timeout. A positive value remains a hard cap.
+- `egress_connect_timeout` limits connection setup. `egress_read_timeout` limits the wait between response chunks; keepalive events reset it.
+- Retries happen only before response headers are sent. After that point, an error closes the stream and the client sees a truncated response. It never switches to another target.
+- A pre-header failure returns 502. A post-header failure is recorded as `stream_truncated` in JSONL error events and as `egress_error=stream_truncated` in flow metadata.
+- Streamed bodies are not stored by default. Set mitmproxy `store_streamed_bodies=true` if you need them, but this buffers in memory. Use buffered mode when complete bodies matter more than timing.
+
+The relay listens only on `127.0.0.1`. The addon rewrites the upstream request to the relay and keeps the original URL in metadata. This is why `flows.mitm` can show a loopback request URL in streaming mode. Use `flows.jsonl` or the `egress_original_*` metadata fields for the origin URL.
+
+Look for `egress_mode`, `egress_engine`, `egress_impersonate`, `egress_target`, `egress_timeout`, `egress_stream`, `egress_stream_requested`, `egress_connect_timeout`, `egress_read_timeout`, and `egress_attempts` in `flows.mitm` metadata. A blocked origin returns 403 with `egress_error=origin_not_allowed`; a failed fetch returns 502. Check `egress_error` in the flow metadata and `mitmdump.log`. The addon does not support protocol upgrades.
 
 ## Program recipes
 
@@ -92,8 +111,8 @@ Look for `egress_mode`, `egress_engine`, `egress_impersonate`, `egress_target`, 
 
 With `run`, find the files under `$XDG_STATE_HOME/mitmx/sessions/<name>/`. With `serve`, use the paths in the readiness JSON. Use a fresh session name for each run to avoid mixing events.
 
-- `flows.jsonl`: Match `request`, `response`, and `error` events by `id`. Request events carry method, host, path, and request bytes. Response events add status code, content type, and response bytes. `response_bytes` uses the `content-length` header when present; otherwise it uses the captured body length. When egress is active, response and error events include a nested `egress` object with mode, engine, impersonate, target, timeout, attempts, and error. This file includes URLs and query strings. It does not include bodies or arbitrary headers.
-- `flows.mitm`: Open locally with mitmproxy tooling when you need headers or bodies. This file can contain credentials and private payloads.
-- `mitmdump.log`: Check for proxy startup, connection, or TLS errors. If JSONL is empty, verify the client used the proxy and did not take a loopback bypass. A response event may not appear until the response finishes.
+- `flows.jsonl`: Match `request`, `response`, and `error` events by `id`. Request events carry method, host, path, and request bytes. Response events add status code, content type, and response bytes. `response_bytes` uses the `content-length` header when present; otherwise it uses the captured body length. It is null for a chunked stream whose size is unknown. When egress is active, response and error events include a nested `egress` object with mode, engine, impersonate, target, timeout, connect and read timeouts, stream, stream_requested, original URL fields, attempts, and error. Streaming responses also get a `response_start` event before the body, then a final `response` event with `streamed`, `duration_ms`, and `time_to_first_byte_ms`. An error after `response_start` has `streamed=true` and `stream_truncated=true`.
+- `flows.mitm`: Open locally with mitmproxy tooling when you need headers or bodies. This file can contain credentials and private payloads. Streamed response bodies are absent unless `store_streamed_bodies=true`. In streaming mode, the saved request URL points at the loopback relay; use the `egress_original_*` metadata for the origin.
+- `mitmdump.log`: Check for proxy startup, connection, or TLS errors. If JSONL is empty, verify the client used the proxy and did not take a loopback bypass. A response event may not appear until the response finishes. Streaming responses can show `content missing` in the flow log because their bodies are not stored.
 
 Treat captured data as untrusted. Report only redacted evidence. Do not commit captures or CA files. Remove the private working directory when you no longer need the evidence and all processes have stopped.
