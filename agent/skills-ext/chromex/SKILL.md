@@ -114,7 +114,9 @@ Use `net` for a short XHR and fetch capture on the active tab. It records one tr
 
 - `open` refuses an existing session name. Use a unique name, close the old session, or pass `--force` to remove a stopped session. `--force` refuses a running session and stops lingering Chrome child processes before it removes the profile.
 - Default is headless Chrome with a fresh profile. Use `--headed` to show the browser.
-- Use `--profile PATH` only when you intentionally need a reusable profile. Treat that profile as secret.
+- Chrome starts with a minimal flag set: the session profile directory, remote debugging, no-first-run, no-default-browser-check, and headless mode when requested. Extensions, sync, bookmarks, the normal keyring, and background networking are not disabled.
+- `open` prefers the requested URL, then `about:blank`, then a normal page. Extension tabs remain listed but are not selected as the initial page. For a non-blank URL, `open` waits for the page URL and load state before it returns.
+- Use `--profile PATH` only when you intentionally need a reusable profile. Treat that profile as secret. Automated use can change sessions or cookies in a real profile.
 - Use `--chrome PATH` if Chrome is not on PATH.
 - `close` stops Chrome and any mitmx proxy started by the session. Logs and screenshots remain in the session directory.
 - If Chrome has exited, `status` reports `running: false`; `close` still stops mitmx.
@@ -129,6 +131,7 @@ Use `net` for a short XHR and fetch capture on the active tab. It records one tr
 - If Chrome is not found, set `CHROME` or pass `--chrome PATH`.
 - If the mitmx sibling executable is not found, pass `--mitmx-path PATH` or set `MITMX`.
 - If a page is blocked in headless mode, retry with `--headed`. Some sites require a visible browser or reject headless HTTP/2 sessions.
+- Reducing Chrome flags does not hide CDP automation. Some sites still block automated browsers.
 - If an action fails after a page change, run `snapshot` again. Do not reuse old refs.
 - If `open` reports an existing session after a failed start, pass `--force`. If the error says the session is still running, run `close NAME` first.
 
