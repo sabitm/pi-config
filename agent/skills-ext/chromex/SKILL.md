@@ -30,23 +30,29 @@ Reuse the same `XDG_STATE_HOME` and session name across shell calls. `open` prin
 ```sh
 "$chromex" snapshot "$name"
 "$chromex" click "$name" e3
+"$chromex" click "$name" --text "Ulasan"
+"$chromex" click "$name" --selector "button[data-testid=review]"
 "$chromex" click-at "$name" 500 390
 "$chromex" fill "$name" e4 "Ada"
 "$chromex" press "$name" Enter --ref e4
 "$chromex" wait "$name" --text "Welcome" --timeout 10
 "$chromex" text "$name" --max-chars 4000
+"$chromex" extract "$name" --selector ".product-card" --attr href --limit 20
+"$chromex" eval "$name" --file script.js
 ```
 
 - `snapshot` uses the accessibility tree. Refs such as `e3` are valid only for the latest snapshot and tab. Use `--max-chars` or `--max-nodes` to limit a large page.
+- `click` accepts a snapshot ref, `--text`, or `--selector`. Text matching tries exact visible text first, then a substring. The selector form clicks the first visible match. These forms scroll the element into view and send a real mouse click at its center; use `click-at` when the element is inside a cross-origin iframe or on a canvas.
 - Use `click-at` when `snapshot` cannot reach an element, such as a cross-origin iframe or a canvas. Coordinates are viewport CSS pixels. Take a normal screenshot, not `--full-page`, immediately before the click. The command does not verify which element receives the click, and animated layouts make coordinates unreliable.
 - After navigation or a large DOM change, run `snapshot` again. A stale ref returns an error.
 - Use `text` to read long page content. Use `snapshot` when you need to act.
+- `extract` returns structured data for every element matching `--selector`: tag, text, href, value, and selected `--attr` values. Use `--limit` and `--max-chars` to control size.
 - `fill` replaces an input value. `type` appends text, or replaces it with `--clear`. `--submit` sends Enter after typing.
 - `press` accepts names such as `Enter`, `Tab`, `Escape`, `ArrowDown`, `Control+A`, and `Shift+Tab`. Use `--ref` to focus an element first.
 - `wait` accepts `--text`, `--selector`, `--url`, or `--idle-ms`. A timeout returns an error.
 - `select` sets a native select value. `scroll` accepts `--dx` and `--dy`, or `--ref` to bring an element into view.
 - `screenshot --full-page` saves a PNG and returns its path.
-- `eval` runs a JavaScript expression in the page. Use it only when the other commands are not sufficient.
+- `eval` runs a JavaScript expression in the page. Use it only when the other commands are not sufficient. Use `--file PATH` for long scripts.
 
 ## Tabs
 
@@ -88,7 +94,7 @@ Use `--mitmx` when you need captured traffic or local mocks.
 "$chromex" close "$name"
 ```
 
-- `open` refuses an existing session name. Use a unique name or close the old session first.
+- `open` refuses an existing session name. Use a unique name, close the old session, or pass `--force` to remove a stopped session. `--force` refuses a running session and stops lingering Chrome child processes before it removes the profile.
 - Default is headless Chrome with a fresh profile. Use `--headed` to show the browser.
 - Use `--profile PATH` only when you intentionally need a reusable profile. Treat that profile as secret.
 - Use `--chrome PATH` if Chrome is not on PATH.
@@ -96,12 +102,17 @@ Use `--mitmx` when you need captured traffic or local mocks.
 - If Chrome has exited, `status` reports `running: false`; `close` still stops mitmx.
 - If `open` fails, read `chrome.log` in the session directory or the error details. The log is not in normal command output.
 
+## Navigation failures
+
+`open` and `goto` fail by default when Chrome lands on `chrome-error://`, `about:neterror`, or a page whose title starts with an HTTP 4xx or 5xx status. Use `--allow-error` to inspect that page. The JSON then has `navigation_ok: false` and a `page_error` object.
+
 ## Troubleshooting
 
 - If Chrome is not found, set `CHROME` or pass `--chrome PATH`.
 - If the mitmx sibling executable is not found, pass `--mitmx-path PATH` or set `MITMX`.
-- If a page is blocked in headless mode, retry with `--headed`. Some sites require a visible browser.
+- If a page is blocked in headless mode, retry with `--headed`. Some sites require a visible browser or reject headless HTTP/2 sessions.
 - If an action fails after a page change, run `snapshot` again. Do not reuse old refs.
+- If `open` reports an existing session after a failed start, pass `--force`. If the error says the session is still running, run `close NAME` first.
 
 ## Security
 
