@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { uuidv7 } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { History, listSessions, resolveSession } from "./src/db.ts";
-import { addNote, type Entry, isUserStart, rowSummaryPrompt, rowSummarySystemPrompt } from "./src/render.ts";
+import { addNote, type Entry, isUserStart, rowSummaryPrompt, rowSummarySaved, rowSummarySystemPrompt } from "./src/render.ts";
 import { openTool, pageTool, rowSummaryTool, sessionsTool } from "./src/tools.ts";
 
 const databaseDir = join(getAgentDir(), "opthist");
@@ -82,7 +82,7 @@ export default function opthist(pi: ExtensionAPI) {
 			const summary = params.summary.trim();
 			if (!summary) throw new Error("The summary is empty.");
 			target.setSummary(user.id, summary);
-			return textResult(`Saved the summary of row #${target.rowOf(user.id)}.`);
+			return textResult(rowSummarySaved(target.rowOf(user.id)));
 		},
 	});
 

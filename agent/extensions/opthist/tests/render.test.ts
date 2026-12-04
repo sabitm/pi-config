@@ -1,5 +1,5 @@
 import { describe, test } from "node:test";
-import { addNote, entryText, noteText, rowSummaryGuideline, rowSummaryPrompt, serializeMessage } from "../src/render.ts";
+import { addNote, entryText, noteText, rowSummaryGuideline, rowSummaryPrompt, rowSummarySaved, serializeMessage } from "../src/render.ts";
 import { expect } from "./expect.ts";
 
 describe("serializeMessage", () => {
@@ -52,6 +52,7 @@ describe("row summary prompts", () => {
 	});
 
 	test("the live guideline still tells the model to call row_summary", () => {
-		expect(rowSummaryGuideline).toContain("Before you end your turn and wait for the user, call row_summary once. Do this also when your message is a plan, a question, or a choice for the user. Write: the request");
+		expect(rowSummaryGuideline).toContain("Before you write your last message of the turn, call row_summary once. Then write the message. Do this also when the message is a plan, a question, or a choice for the user. Write: the request");
+		expect(rowSummarySaved(3)).toBe("Saved the summary of row #3. Now write your message to the user. If you already wrote it, do not repeat it.");
 	});
 });

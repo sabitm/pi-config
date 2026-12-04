@@ -6,7 +6,11 @@ export const openToolName = "history_open";
 export const sessionsToolName = "history_sessions";
 export const summaryMaxChars = 1500;
 export const rowSummaryContent = `Write: the request, what you did, the results, exact values (paths, versions, numbers, names), and decisions with their reasons. At most ${summaryMaxChars} characters.`;
-export const rowSummaryGuideline = `Before you end your turn and wait for the user, call ${rowSummaryToolName} once. Do this also when your message is a plan, a question, or a choice for the user. ${rowSummaryContent}`;
+export const rowSummaryGuideline = `Before you write your last message of the turn, call ${rowSummaryToolName} once. Then write the message. Do this also when the message is a plan, a question, or a choice for the user. ${rowSummaryContent}`;
+// The result tells the model to write its message after the call: a message written before the call and repeated after it
+// shows twice.
+export const rowSummarySaved = (row: number | undefined) =>
+	`Saved the summary of row #${row}. Now write your message to the user. If you already wrote it, do not repeat it.`;
 const historyTools = new Set([pageToolName, openToolName]);
 
 type Part = { type: string; text?: string; name?: string; arguments?: unknown };
