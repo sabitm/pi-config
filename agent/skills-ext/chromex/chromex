@@ -251,6 +251,33 @@ function isOwnChrome(session) {
     cmdline.includes(session.profile_dir);
 }
 
+function profilePids(profileDir) {
+  const pids = [];
+  let entries;
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return pids;
+  }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid) continue;
+    const cmdline = processCmdline(pid);
+    if (cmdline.includes(profileDir)) pids.push(pid);
+  }
+  return pids;
+}
+
+async function waitForProfileExit(profileDir, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (profilePids(profileDir).length === 0) return true;
+    await sleep(100);
+  }
+  return profilePids(profileDir).length === 0;
+}
+
 class CdpConnection {
   constructor(url) {
     this.url = url;
@@ -436,6 +463,18 @@ async function pageInfo(cdp, sessionId) {
   } catch {
     return { url: "", title: "", ready_state: "" };
   }
+}
+
+function pageErrorFromInfo(info) {
+  const url = String(info?.url || "");
+  const title = String(info?.title || "").replace(/\s+/g, " ").trim();
+  if (url.startsWith("chrome-error://") || url.startsWith("about:neterror")) {
+    return { reason: "Chrome error page", url, title };
+  }
+  if (/^[45]\d\d(?:\s|$)/.test(title)) {
+    return { reason: title, url, title };
+  }
+  return null;
 }
 
 async function waitReady(cdp, sessionId, targetState = "load", timeoutMs = 15000) {
@@ -1118,7 +1157,10 @@ async function stopMitmx(mitmx) {
 }
 
 async function stopChrome(session) {
-  if (!isAlive(session.pid)) return;
+  if (!isAlive(session.pid)) {
+    await stopProfileProcesses(session.profile_dir);
+    return;
+  }
   if (!isOwnChrome(session)) {
     throw new CliError(`refusing to stop PID ${session.pid}; its command line does not match this session`);
   }
@@ -1137,10 +1179,25 @@ async function stopChrome(session) {
   }
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
-    if (!isAlive(session.pid)) return;
+    if (!isAlive(session.pid)) break;
     await sleep(100);
   }
-  await stopPid(session.pid, { group: true });
+  if (isAlive(session.pid)) {
+    await stopPid(session.pid, { group: true });
+  }
+  await stopProfileProcesses(session.profile_dir);
+}
+
+async function stopProfileProcesses(profileDir) {
+  const pids = profilePids(profileDir);
+  for (const pid of pids) {
+    try {
+      await stopPid(pid, { group: false });
+    } catch {
+      // Best effort; the process may already be gone.
+    }
+  }
+  await waitForProfileExit(profileDir, 3000);
 }
 
 async function waitForChrome(profileDir, pid, logPath, timeoutMs = 20000) {
@@ -1216,7 +1273,29 @@ async function openSession(options, rest) {
   const name = sessionNameFrom(options, rest);
   const directory = sessionDir(name);
   if (fs.existsSync(directory)) {
-    throw new CliError(`session ${name} already exists; choose another name or close it first`);
+    if (!options.force) {
+      throw new CliError(
+        `session ${name} already exists; close it first or pass --force to remove a stopped session`
+      );
+    }
+    let existing = null;
+    try {
+      existing = readJsonFile(path.join(directory, "session.json"));
+    } catch {
+      // A corrupt or incomplete session can be removed with --force.
+    }
+    const chromeRunning = existing ? isOwnChrome(existing) : false;
+    const mitmxRunning = Boolean(
+      existing?.mitmx?.info?.mitmdump_pid &&
+      isAlive(existing.mitmx.info.mitmdump_pid)
+    );
+    if (chromeRunning || mitmxRunning) {
+      throw new CliError(
+        `session ${name} is still running; close it before using --force`
+      );
+    }
+    if (existing?.profile_dir) await stopProfileProcesses(existing.profile_dir);
+    fs.rmSync(directory, { recursive: true, force: true });
   }
   if (options.headed && options.headless) {
     throw new CliError("--headed and --headless cannot be combined");
@@ -1309,13 +1388,18 @@ async function openSession(options, rest) {
       saveSession(session);
       const sessionId = await attachTarget(cdp, session.active_target);
       await enablePage(cdp, sessionId);
+      let navigationError = null;
       const requestedUrl = options.url || "about:blank";
       if (requestedUrl !== "about:blank") {
         const currentUrl = await waitForPageUrl(cdp, sessionId, 15000);
         if (!currentUrl) {
           const response = await cdp.send("Page.navigate", { url: requestedUrl }, sessionId, 60000);
           if (response.errorText) {
-            throw new CliError(`navigation failed: ${response.errorText}`);
+            navigationError = {
+              reason: response.errorText,
+              url: requestedUrl,
+              title: "",
+            };
           }
         }
       }
@@ -1326,6 +1410,10 @@ async function openSession(options, rest) {
         Math.min(Math.max(floatOption(options.timeout, 15, "--timeout") * 1000, 1000), 30000)
       );
       const info = await pageInfo(cdp, sessionId);
+      const pageError = navigationError || pageErrorFromInfo(info);
+      if (pageError && !options["allow-error"]) {
+        throw new CliError(`navigation failed: ${pageError.reason}`, pageError);
+      }
       session.last_url = info.url;
       session.last_title = info.title;
       session.last_ready_state = info.ready_state || readyState || "";
@@ -1343,6 +1431,8 @@ async function openSession(options, rest) {
         url: session.last_url,
         title: session.last_title,
         ready_state: session.last_ready_state,
+        navigation_ok: !pageError,
+        page_error: pageError,
         target_id: session.active_target,
         tabs: targets.map((target, index) => targetSummary(target, index, session.active_target)),
         mitmx: session.mitmx,
@@ -1516,9 +1606,9 @@ async function gotoPage(options, rest) {
   if (!isOwnChrome(session)) throw new CliError(`session ${name} is not running`);
   return withPage(session, options, async (cdp, sessionId) => {
     const response = await cdp.send("Page.navigate", { url }, sessionId, 60000);
-    if (response.errorText) {
-      throw new CliError(`navigation failed: ${response.errorText}`);
-    }
+    const navigationError = response.errorText
+      ? { reason: response.errorText, url, title: "" }
+      : null;
     const waitMode = options.wait || "load";
     if (!["load", "domcontentloaded", "none"].includes(waitMode)) {
       throw new CliError("--wait must be load, domcontentloaded, or none");
@@ -1528,7 +1618,18 @@ async function gotoPage(options, rest) {
     if (waitMode !== "none" && state == null) {
       throw new CliError(`navigation did not reach ${waitMode} within ${waitTimeout / 1000}s`);
     }
-    return { action: "goto", requested_url: url, ready_state: state };
+    const info = await pageInfo(cdp, sessionId);
+    const pageError = navigationError || pageErrorFromInfo(info);
+    if (pageError && !options["allow-error"]) {
+      throw new CliError(`navigation failed: ${pageError.reason}`, pageError);
+    }
+    return {
+      action: "goto",
+      requested_url: url,
+      ready_state: state,
+      navigation_ok: !pageError,
+      page_error: pageError,
+    };
   });
 }
 
@@ -1587,18 +1688,183 @@ async function textPage(options, rest) {
   });
 }
 
+async function clickResolved(cdp, sessionId, resolved, options) {
+  if (resolved?.error) throw new CliError(resolved.error);
+  if (!resolved || !(resolved.width >= 1) || !(resolved.height >= 1)) {
+    throw new CliError("click target has no clickable size");
+  }
+  const viewport = await pageEval(cdp, sessionId, "({width: innerWidth, height: innerHeight})");
+  const x = Math.min(Math.max(resolved.x, 0), Math.max(viewport.width - 1, 0));
+  const y = Math.min(Math.max(resolved.y, 0), Math.max(viewport.height - 1, 0));
+  const result = await clickPoint(cdp, sessionId, x, y, {
+    button: options.button || "left",
+    count: options.count,
+  });
+  return { ...resolved, ...result };
+}
+
+async function clickByText(cdp, sessionId, text, options) {
+  const resolved = await pageEval(
+    cdp,
+    sessionId,
+    `(() => {
+      const want = ${JSON.stringify(text)};
+      const normalize = (value) => String(value || "").replace(/\\s+/g, " ").trim();
+      const visible = (element) => {
+        const box = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return box.width > 0 && box.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+      };
+      const actionable = "button,a,[role=button],input[type=button],input[type=submit],summary,[tabindex]";
+      const find = (elements) => {
+        const candidates = elements.filter((element) => visible(element));
+        return candidates.find((element) =>
+          normalize(element.innerText || element.value || "") === want
+        ) || candidates.find((element) =>
+          normalize(element.innerText || element.value || "").includes(want)
+        );
+      };
+      let target = find([...document.querySelectorAll(actionable)]);
+      if (!target) target = find([...document.querySelectorAll("body *")]);
+      if (!target) return { error: "no visible element with text: " + want };
+      const clickable = target.closest(actionable) || target;
+      clickable.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      return new Promise((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          const box = clickable.getBoundingClientRect();
+          resolve({
+            x: box.left + box.width / 2,
+            y: box.top + box.height / 2,
+            width: box.width,
+            height: box.height,
+            tag: clickable.tagName.toLowerCase(),
+            text: normalize(clickable.innerText || clickable.value || "").slice(0, 300),
+            matched: normalize(target.innerText || target.value || "").slice(0, 300),
+          });
+        }));
+      });
+    })()`
+  );
+  return clickResolved(cdp, sessionId, resolved, options);
+}
+
+async function clickBySelector(cdp, sessionId, selector, options) {
+  const resolved = await pageEval(
+    cdp,
+    sessionId,
+    `(() => {
+      const normalize = (value) => String(value || "").replace(/\\s+/g, " ").trim();
+      const visible = (element) => {
+        const box = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return box.width > 0 && box.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+      };
+      let elements;
+      try {
+        elements = [...document.querySelectorAll(${JSON.stringify(selector)})];
+      } catch (error) {
+        return { error: "invalid selector: " + error.message };
+      }
+      const target = elements.find((element) => visible(element));
+      if (!target) return { error: "selector matched no visible element" };
+      const clickable = target.closest("button,a,[role=button],input[type=button],input[type=submit],summary") || target;
+      clickable.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      return new Promise((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          const box = clickable.getBoundingClientRect();
+          resolve({
+            x: box.left + box.width / 2,
+            y: box.top + box.height / 2,
+            width: box.width,
+            height: box.height,
+            tag: clickable.tagName.toLowerCase(),
+            text: normalize(clickable.innerText || clickable.value || "").slice(0, 300),
+            selector: ${JSON.stringify(selector)},
+          });
+        }));
+      });
+    })()`
+  );
+  return clickResolved(cdp, sessionId, resolved, options);
+}
+
 async function clickPage(options, rest) {
   const name = sessionNameFrom(options, rest);
   const ref = rest[1];
-  if (!ref) throw new CliError("click requires a ref from snapshot");
+  const hasRef = Boolean(ref);
+  const hasText = options.text != null;
+  const hasSelector = options.selector != null;
+  if ([hasRef, hasText, hasSelector].filter(Boolean).length !== 1) {
+    throw new CliError("click accepts one of REF, --text TEXT, or --selector CSS");
+  }
+  if (hasText && !options.text.trim()) throw new CliError("--text must not be empty");
+  if (hasSelector && !options.selector.trim()) throw new CliError("--selector must not be empty");
   const session = readSession(name);
   if (!isOwnChrome(session)) throw new CliError(`session ${name} is not running`);
   return withPage(session, options, async (cdp, sessionId, target) => {
-    const result = await clickRef(cdp, sessionId, session, target.targetId, ref, {
-      button: options.button || "left",
-      count: options.count,
-    });
-    return { action: "click", ...result };
+    let result;
+    if (hasRef) {
+      result = await clickRef(cdp, sessionId, session, target.targetId, ref, {
+        button: options.button || "left",
+        count: options.count,
+      });
+    } else if (hasText) {
+      result = await clickByText(cdp, sessionId, options.text, options);
+    } else {
+      result = await clickBySelector(cdp, sessionId, options.selector, options);
+    }
+    return {
+      action: "click",
+      by: hasRef ? "ref" : hasText ? "text" : "selector",
+      ...result,
+    };
+  });
+}
+
+async function extractPage(options, rest) {
+  const name = sessionNameFrom(options, rest);
+  const selector = options.selector;
+  if (!selector) throw new CliError("extract requires --selector CSS");
+  if (!selector.trim()) throw new CliError("--selector must not be empty");
+  const maxChars = Math.max(intOption(options["max-chars"], 1000, "--max-chars"), 50);
+  const limit = Math.max(Math.min(intOption(options.limit, 200, "--limit"), 1000), 1);
+  const attrs = Array.isArray(options.attr) ? options.attr : options.attr ? [options.attr] : [];
+  const session = readSession(name);
+  if (!isOwnChrome(session)) throw new CliError(`session ${name} is not running`);
+  return withPage(session, options, async (cdp, sessionId) => {
+    const result = await pageEval(
+      cdp,
+      sessionId,
+      `(() => {
+        const selector = ${JSON.stringify(selector)};
+        const attrs = ${JSON.stringify(attrs)};
+        const maxChars = ${maxChars};
+        const limit = ${limit};
+        const normalize = (value) => String(value == null ? "" : value).replace(/\\s+/g, " ").trim();
+        let elements;
+        try {
+          elements = [...document.querySelectorAll(selector)];
+        } catch (error) {
+          return { error: "invalid selector: " + error.message };
+        }
+        const items = elements.slice(0, limit).map((element) => ({
+          tag: element.tagName.toLowerCase(),
+          text: normalize(element.innerText !== undefined ? element.innerText : element.textContent).slice(0, maxChars),
+          href: element.getAttribute("href") || undefined,
+          src: element.getAttribute("src") || undefined,
+          value: "value" in element ? element.value : undefined,
+          attrs: Object.fromEntries(attrs.map((name) => [name, element.getAttribute(name)])),
+        }));
+        return {
+          count: elements.length,
+          returned: items.length,
+          truncated: elements.length > items.length,
+          items,
+        };
+      })()`
+    );
+    if (result?.error) throw new CliError(result.error);
+    return { action: "extract", selector, ...result };
   });
 }
 
@@ -1849,8 +2115,21 @@ async function screenshotPage(options, rest) {
 
 async function evalPageCommand(options, rest) {
   const name = sessionNameFrom(options, rest);
-  const expression = rest.slice(1).join(" ");
-  if (!expression) throw new CliError("eval requires a JavaScript expression");
+  const inline = rest.slice(1).join(" ");
+  let expression = inline;
+  if (options.file) {
+    if (inline.trim()) {
+      throw new CliError("eval accepts either EXPRESSION or --file, not both");
+    }
+    try {
+      expression = fs.readFileSync(path.resolve(options.file), "utf8");
+    } catch (error) {
+      throw new CliError(`cannot read eval file: ${error.message}`);
+    }
+  }
+  if (!expression || !expression.trim()) {
+    throw new CliError("eval requires a JavaScript expression or --file PATH");
+  }
   const maxChars = Math.max(intOption(options["max-chars"], 20000, "--max-chars"), 100);
   const session = readSession(name);
   if (!isOwnChrome(session)) throw new CliError(`session ${name} is not running`);
@@ -1977,17 +2256,22 @@ function helpText() {
 
 Usage:
   chromex open --name NAME [--url URL] [--headed] [--profile PATH]
-               [--chrome PATH] [--mitmx]
+               [--chrome PATH] [--mitmx] [--force] [--allow-error]
                [--mitmx-path PATH] [--mitmx-script PATH] [--mitmx-set KEY=VALUE]
   chromex status NAME
   chromex list
   chromex close NAME
 
   chromex goto NAME URL [--wait load|domcontentloaded|none] [--timeout SEC]
+                   [--allow-error]
   chromex snapshot NAME [--max-chars N] [--max-nodes N]
   chromex text NAME [--ref REF] [--max-chars N]
   chromex click NAME REF [--button left|right|middle] [--count N]
+  chromex click NAME --text TEXT [--button left|right|middle] [--count N]
+  chromex click NAME --selector CSS [--button left|right|middle] [--count N]
   chromex click-at NAME X Y [--button left|right|middle] [--count N]
+  chromex extract NAME --selector CSS [--attr NAME ...] [--limit N]
+                   [--max-chars N]
   chromex fill NAME REF TEXT
   chromex type NAME REF TEXT [--clear] [--submit]
   chromex press NAME KEY [--ref REF]
@@ -1997,6 +2281,7 @@ Usage:
                  [--idle-ms N] [--timeout SEC]
   chromex screenshot NAME [--out PATH] [--full-page]
   chromex eval NAME EXPRESSION [--max-chars N]
+  chromex eval NAME --file PATH [--max-chars N]
   chromex tabs NAME
   chromex tab NAME INDEX
   chromex tab NAME --new URL
@@ -2016,6 +2301,11 @@ const CLI_OPTIONS = {
   headless: { type: "boolean" },
   profile: { type: "string" },
   chrome: { type: "string" },
+  force: { type: "boolean" },
+  "allow-error": { type: "boolean" },
+  file: { type: "string" },
+  attr: { type: "string", multiple: true },
+  limit: { type: "string" },
   mitmx: { type: "boolean" },
   "mitmx-path": { type: "string" },
   "mitmx-script": { type: "string", multiple: true },
@@ -2087,6 +2377,9 @@ async function main() {
       return 0;
     case "text":
       outputJson(await textPage(options, rest));
+      return 0;
+    case "extract":
+      outputJson(await extractPage(options, rest));
       return 0;
     case "click":
       outputJson(await clickPage(options, rest));
