@@ -431,6 +431,40 @@ function targetSummary(target, index, activeTarget) {
   };
 }
 
+function samePageUrl(left, right) {
+  try {
+    const a = new URL(left);
+    const b = new URL(right);
+    return a.origin === b.origin &&
+      a.pathname === b.pathname &&
+      a.search === b.search &&
+      a.hash === b.hash;
+  } catch {
+    return left === right;
+  }
+}
+
+// Extension tabs in a real profile must not become the initial page.
+function selectOpenTarget(targets, requestedUrl) {
+  const pages = targets.filter((target) => !target.url.startsWith("devtools://"));
+  const usable = pages.filter((target) => !target.url.startsWith("chrome-extension://"));
+  const exact = pages.find((target) => samePageUrl(target.url, requestedUrl));
+  if (exact) return { target: exact, navigate: false };
+  if (requestedUrl === "about:blank") {
+    const blank = usable.find((target) => target.url === "about:blank");
+    return blank ? { target: blank, navigate: false } : null;
+  }
+  const normal = usable.find((target) =>
+    target.url &&
+    target.url !== "about:blank" &&
+    !target.url.startsWith("chrome://")
+  );
+  if (normal) return { target: normal, navigate: true };
+  const blank = usable.find((target) => target.url === "about:blank");
+  if (blank) return { target: blank, navigate: true };
+  return null;
+}
+
 async function attachTarget(cdp, targetId) {
   let lastError = null;
   for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -507,6 +541,19 @@ function pageErrorFromInfo(info) {
   return null;
 }
 
+// Target.getTargets can report the new URL before Runtime evaluates the new document.
+async function waitForNavigationUrl(cdp, sessionId, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const info = await pageInfo(cdp, sessionId);
+    if (info.url && info.url !== "about:blank" && !info.url.startsWith("chrome://newtab")) {
+      return info.url;
+    }
+    await sleep(100);
+  }
+  return null;
+}
+
 async function waitReady(cdp, sessionId, targetState = "load", timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -521,22 +568,6 @@ async function waitReady(cdp, sessionId, targetState = "load", timeoutMs = 15000
       if (targetState === "load" && state === "complete") return state;
     } catch {
       // A navigation may replace the execution context. Retry.
-    }
-    await sleep(100);
-  }
-  return null;
-}
-
-async function waitForPageUrl(cdp, sessionId, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const url = await pageEval(cdp, sessionId, "location.href", { timeoutMs: 5000 });
-      if (url && url !== "about:blank" && !url.startsWith("chrome://newtab")) {
-        return url;
-      }
-    } catch {
-      // The initial target may not have a document yet.
     }
     await sleep(100);
   }
@@ -1263,6 +1294,8 @@ async function waitForChrome(profileDir, pid, logPath, timeoutMs = 20000) {
   throw new CliError("timed out waiting for Chrome DevTools", { log: tailFile(logPath) });
 }
 
+// Keep this list minimal. Extra switches can change keyring, sync, extension,
+// and network behavior, so a real profile will not behave like a desktop launch.
 function chromeArgs(session, options) {
   const args = [
     `--user-data-dir=${session.profile_dir}`,
@@ -1270,21 +1303,6 @@ function chromeArgs(session, options) {
     "--remote-allow-origins=*",
     "--no-first-run",
     "--no-default-browser-check",
-    "--disable-default-apps",
-    "--disable-extensions",
-    "--disable-component-extensions-with-background-pages",
-    "--disable-sync",
-    "--disable-background-networking",
-    "--disable-features=OptimizationHints,OptimizationGuideModelDownloading,Translate,MediaRouter",
-    "--disable-component-update",
-    "--disable-domain-reliability",
-    "--disable-client-side-phishing-detection",
-    "--metrics-recording-only",
-    "--no-pings",
-    "--password-store=basic",
-    "--use-mock-keychain",
-    "--force-device-scale-factor=1",
-    "--window-size=1280,900",
   ];
   if (session.headless) args.push("--headless=new");
   if (session.mitmx) {
@@ -1406,31 +1424,60 @@ async function openSession(options, rest) {
         await sleep(100);
         targets = await listTargets(cdp);
       }
-      if (targets.length === 0) {
-        await cdp.send("Target.createTarget", { url: options.url || "about:blank" });
+      const requestedUrl = options.url || "about:blank";
+      let selection = selectOpenTarget(targets, requestedUrl);
+      const selectionDeadline = Date.now() + 2000;
+      while (!selection && Date.now() < selectionDeadline) {
+        await sleep(100);
+        targets = await listTargets(cdp);
+        selection = selectOpenTarget(targets, requestedUrl);
+      }
+      if (!selection) {
+        const created = await cdp.send("Target.createTarget", { url: requestedUrl });
         await sleep(300);
         targets = await listTargets(cdp);
+        const createdTarget = targets.find((target) => target.targetId === created.targetId);
+        if (!createdTarget) {
+          throw new CliError("Chrome did not create a page target");
+        }
+        selection = {
+          target: createdTarget,
+          navigate: requestedUrl !== "about:blank" && createdTarget.url !== requestedUrl,
+        };
       }
-      if (targets.length === 0) {
-        throw new CliError("Chrome did not create a page target");
+      if (!selection) {
+        throw new CliError("Chrome did not create a usable page target");
       }
-      session.active_target = targets[0].targetId;
+      session.active_target = selection.target.targetId;
       saveSession(session);
       const sessionId = await attachTarget(cdp, session.active_target);
       await enablePage(cdp, sessionId);
       let navigationError = null;
-      const requestedUrl = options.url || "about:blank";
-      if (requestedUrl !== "about:blank") {
-        const currentUrl = await waitForPageUrl(cdp, sessionId, 15000);
-        if (!currentUrl) {
-          const response = await cdp.send("Page.navigate", { url: requestedUrl }, sessionId, 60000);
-          if (response.errorText) {
-            navigationError = {
-              reason: response.errorText,
-              url: requestedUrl,
-              title: "",
-            };
-          }
+      if (selection.navigate) {
+        const response = await cdp.send("Page.navigate", { url: requestedUrl }, sessionId, 60000);
+        if (response.errorText) {
+          navigationError = {
+            reason: response.errorText,
+            url: requestedUrl,
+            title: "",
+          };
+        }
+      }
+      if (!navigationError && requestedUrl !== "about:blank") {
+        const navigatedUrl = await waitForNavigationUrl(
+          cdp,
+          sessionId,
+          Math.min(
+            Math.max(floatOption(options.timeout, 15, "--timeout") * 1000, 1000),
+            30000
+          )
+        );
+        if (!navigatedUrl) {
+          navigationError = {
+            reason: "navigation did not start",
+            url: requestedUrl,
+            title: "",
+          };
         }
       }
       const readyState = await waitReady(
