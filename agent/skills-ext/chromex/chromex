@@ -10,6 +10,18 @@ const { parseArgs } = require("util");
 
 const APP = "chromex";
 const VERSION = 1;
+const NET_MAX_REQUESTS = 500;
+const NET_MAX_BODY_DEFAULT = 64 * 1024;
+const NET_MAX_BODY_LIMIT = 1024 * 1024;
+const NET_MAX_TOTAL_BODY = 8 * 1024 * 1024;
+const NET_SENSITIVE_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "x-auth-token",
+]);
 
 // Chrome creates many profile files with the inherited umask. Keep the whole
 // session tree private because snapshots and screenshots can contain secrets.
@@ -284,6 +296,7 @@ class CdpConnection {
     this.ws = null;
     this.nextId = 0;
     this.pending = new Map();
+    this.eventHandlers = new Map();
     this.closed = false;
     this.closeError = null;
   }
@@ -313,6 +326,11 @@ class CdpConnection {
     });
   }
 
+  onEvent(method, handler) {
+    if (!this.eventHandlers.has(method)) this.eventHandlers.set(method, new Set());
+    this.eventHandlers.get(method).add(handler);
+  }
+
   onMessage(event) {
     let message;
     try {
@@ -320,7 +338,18 @@ class CdpConnection {
     } catch {
       return;
     }
-    if (message.id == null) return;
+    if (message.id == null) {
+      const handlers = this.eventHandlers.get(message.method);
+      if (!handlers) return;
+      for (const handler of handlers) {
+        try {
+          handler(message.params || {}, message.sessionId);
+        } catch {
+          // Event handlers must not break the CDP connection.
+        }
+      }
+      return;
+    }
     const pending = this.pending.get(message.id);
     if (!pending) return;
     this.pending.delete(message.id);
@@ -343,6 +372,7 @@ class CdpConnection {
       pending.reject(this.closeError || new CliError("Chrome CDP connection closed"));
     }
     this.pending.clear();
+    this.eventHandlers.clear();
   }
 
   send(method, params = {}, sessionId = null, timeoutMs = 30000) {
@@ -2113,6 +2143,243 @@ async function screenshotPage(options, rest) {
   });
 }
 
+function redactHeaders(headers) {
+  const redacted = {};
+  if (!headers || typeof headers !== "object") return redacted;
+  for (const [name, value] of Object.entries(headers)) {
+    redacted[name] = NET_SENSITIVE_HEADERS.has(name.toLowerCase())
+      ? "[redacted]"
+      : value;
+  }
+  return redacted;
+}
+
+class NetworkCapture {
+  constructor({ filter, includeBodies, maxBody }) {
+    this.filter = String(filter || "").toLowerCase();
+    this.includeBodies = includeBodies;
+    this.maxBody = maxBody;
+    this.records = [];
+    this.byRequestId = new Map();
+    this.pendingRequestExtra = new Map();
+    this.pendingResponseExtra = new Map();
+    this.active = new Set();
+    this.lastActivity = Date.now();
+    this.recordsTruncated = false;
+    this.bodyCaptureTruncated = false;
+    this.bodyBudget = NET_MAX_TOTAL_BODY;
+  }
+
+  handleRequest(params) {
+    if (!params?.request || !params.requestId) return;
+    if (params.type !== "XHR" && params.type !== "Fetch") return;
+    const url = String(params.request.url || "");
+    if (this.filter && !url.toLowerCase().includes(this.filter)) return;
+    this.lastActivity = Date.now();
+    let record = this.byRequestId.get(params.requestId);
+    if (!record) {
+      if (this.records.length >= NET_MAX_REQUESTS) {
+        this.recordsTruncated = true;
+        return;
+      }
+      record = {
+        request_id: params.requestId,
+        url,
+        method: String(params.request.method || "GET"),
+        resource_type: params.type,
+        request_headers: redactHeaders(params.request.headers),
+        started_at: params.timestamp,
+      };
+      this.records.push(record);
+      this.byRequestId.set(params.requestId, record);
+      const extraHeaders = this.pendingRequestExtra.get(params.requestId);
+      if (extraHeaders) {
+        record.request_headers = {
+          ...record.request_headers,
+          ...redactHeaders(extraHeaders),
+        };
+        this.pendingRequestExtra.delete(params.requestId);
+      }
+    } else if (params.redirectResponse) {
+      record.redirects = record.redirects || [];
+      record.redirects.push({
+        url: record.url,
+        status: params.redirectResponse.status,
+        status_text: params.redirectResponse.statusText || "",
+      });
+      record.url = url;
+      record.method = String(params.request.method || record.method);
+      record.request_headers = redactHeaders(params.request.headers);
+    }
+    this.active.add(params.requestId);
+    if (params.request.postData != null) {
+      record._requestPostData = String(params.request.postData);
+    }
+  }
+
+  handleRequestExtraInfo(params) {
+    const record = this.byRequestId.get(params.requestId);
+    if (!record) {
+      this.pendingRequestExtra.set(params.requestId, params.headers);
+      return;
+    }
+    this.lastActivity = Date.now();
+    record.request_headers = {
+      ...record.request_headers,
+      ...redactHeaders(params.headers),
+    };
+  }
+
+  handleResponse(params) {
+    const record = this.byRequestId.get(params.requestId);
+    if (!record) return;
+    this.lastActivity = Date.now();
+    const response = params.response || {};
+    record.status = response.status;
+    record.status_text = response.statusText || "";
+    record.mime_type = response.mimeType || "";
+    record.protocol = response.protocol || "";
+    record.remote_ip = response.remoteIPAddress || "";
+    record.response_headers = {
+      ...record.response_headers,
+      ...redactHeaders(response.headers),
+    };
+    record.from_cache = Boolean(response.fromDiskCache);
+    const extra = this.pendingResponseExtra.get(params.requestId);
+    if (extra) {
+      record.response_headers = {
+        ...record.response_headers,
+        ...redactHeaders(extra.headers),
+      };
+      if (record.status == null && extra.statusCode != null) {
+        record.status = extra.statusCode;
+      }
+      this.pendingResponseExtra.delete(params.requestId);
+    }
+  }
+
+  handleResponseExtraInfo(params) {
+    const record = this.byRequestId.get(params.requestId);
+    if (!record) {
+      this.pendingResponseExtra.set(params.requestId, params);
+      return;
+    }
+    this.lastActivity = Date.now();
+    record.response_headers = {
+      ...record.response_headers,
+      ...redactHeaders(params.headers),
+    };
+    if (record.status == null && params.statusCode != null) {
+      record.status = params.statusCode;
+    }
+  }
+
+  handleFinished(params) {
+    const record = this.byRequestId.get(params.requestId);
+    if (!record) return;
+    this.active.delete(params.requestId);
+    this.lastActivity = Date.now();
+    record._finished = true;
+    if (record.started_at != null && params.timestamp != null) {
+      record.duration_ms = Math.max(0, Math.round((params.timestamp - record.started_at) * 1000));
+    }
+  }
+
+  handleFailed(params) {
+    const record = this.byRequestId.get(params.requestId);
+    if (!record) return;
+    this.active.delete(params.requestId);
+    this.lastActivity = Date.now();
+    record.error = params.errorText || "network loading failed";
+    record.canceled = Boolean(params.canceled);
+    record._finished = true;
+  }
+
+  async waitForIdle(deadline, idleMs = 500) {
+    while (Date.now() < deadline) {
+      if (this.active.size === 0 && Date.now() - this.lastActivity >= idleMs) {
+        return true;
+      }
+      await sleep(100);
+    }
+    return this.active.size === 0;
+  }
+
+  storeBody(record, key, raw, base64 = false) {
+    const text = String(raw == null ? "" : raw);
+    if (this.bodyBudget <= 0) {
+      this.bodyCaptureTruncated = true;
+      return;
+    }
+    const limit = Math.min(this.maxBody, this.bodyBudget);
+    const value = text.slice(0, limit);
+    record[key] = value;
+    if (base64) record[`${key}_base64`] = true;
+    if (text.length > limit) record[`${key}_truncated`] = true;
+    this.bodyBudget -= value.length;
+    if (limit < this.maxBody) this.bodyCaptureTruncated = true;
+  }
+
+  async finish(cdp, sessionId) {
+    if (this.includeBodies) {
+      for (const record of this.records) {
+        if (record._requestPostData != null) {
+          this.storeBody(record, "request_body", record._requestPostData);
+        } else if (!["GET", "HEAD"].includes(record.method)) {
+          try {
+            const result = await cdp.send(
+              "Network.getRequestPostData",
+              { requestId: record.request_id },
+              sessionId,
+              5000
+            );
+            if (result.postData != null) {
+              this.storeBody(record, "request_body", result.postData);
+            }
+          } catch {
+            // Some requests have no request body.
+          }
+        }
+        if (
+          record._finished &&
+          !record.error &&
+          record.method !== "HEAD" &&
+          record.status !== 204 &&
+          record.status !== 304
+        ) {
+          try {
+            const result = await cdp.send(
+              "Network.getResponseBody",
+              { requestId: record.request_id },
+              sessionId,
+              5000
+            );
+            this.storeBody(record, "response_body", result.body, Boolean(result.base64Encoded));
+          } catch {
+            // Some responses have no retrievable body.
+          }
+        }
+      }
+    }
+    for (const record of this.records) {
+      delete record._requestPostData;
+      delete record._finished;
+    }
+    this.pendingRequestExtra.clear();
+    this.pendingResponseExtra.clear();
+  }
+
+  summary() {
+    return {
+      request_count: this.records.length,
+      returned_count: this.records.length,
+      records_truncated: this.recordsTruncated,
+      body_capture_truncated: this.bodyCaptureTruncated,
+      requests: this.records,
+    };
+  }
+}
+
 async function evalPageCommand(options, rest) {
   const name = sessionNameFrom(options, rest);
   const inline = rest.slice(1).join(" ");
@@ -2143,6 +2410,111 @@ async function evalPageCommand(options, rest) {
     }
     return { action: "eval", result: value === undefined ? null : value, truncated };
   });
+}
+
+async function netPage(options, rest) {
+  const name = sessionNameFrom(options, rest);
+  const trigger = options.url != null
+    ? "url"
+    : options.reload
+      ? "reload"
+      : options.eval != null
+        ? "eval"
+        : null;
+  const triggerCount = [options.url != null, Boolean(options.reload), options.eval != null]
+    .filter(Boolean).length;
+  if (triggerCount !== 1) {
+    throw new CliError("net requires exactly one of --url URL, --reload, or --eval EXPRESSION");
+  }
+  if (options.url != null && !String(options.url).trim()) {
+    throw new CliError("--url must not be empty");
+  }
+  if (options.eval != null && !String(options.eval).trim()) {
+    throw new CliError("--eval must not be empty");
+  }
+  const timeoutMs = Math.min(
+    Math.max(floatOption(options.timeout, 10, "--timeout") * 1000, 1000),
+    120000
+  );
+  const maxBody = Math.min(
+    Math.max(intOption(options["max-body"], NET_MAX_BODY_DEFAULT, "--max-body"), 0),
+    NET_MAX_BODY_LIMIT
+  );
+  const includeBodies = Boolean(options["include-bodies"]);
+  const filter = options.filter ? String(options.filter) : "";
+  const session = readSession(name);
+  if (!isOwnChrome(session)) throw new CliError(`session ${name} is not running`);
+
+  const result = await withPage(session, options, async (cdp, sessionId) => {
+    const capture = new NetworkCapture({ filter, includeBodies, maxBody });
+    cdp.onEvent("Network.requestWillBeSent", (params) => capture.handleRequest(params));
+    cdp.onEvent("Network.requestWillBeSentExtraInfo", (params) => capture.handleRequestExtraInfo(params));
+    cdp.onEvent("Network.responseReceived", (params) => capture.handleResponse(params));
+    cdp.onEvent("Network.responseReceivedExtraInfo", (params) => capture.handleResponseExtraInfo(params));
+    cdp.onEvent("Network.loadingFinished", (params) => capture.handleFinished(params));
+    cdp.onEvent("Network.loadingFailed", (params) => capture.handleFailed(params));
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    await cdp.send("Network.enable", { maxPostDataSize: NET_MAX_BODY_LIMIT }, sessionId, 10000);
+
+    if (trigger === "url") {
+      const response = await cdp.send(
+        "Page.navigate",
+        { url: options.url },
+        sessionId,
+        Math.max(deadline - Date.now(), 1000)
+      );
+      if (response.errorText) {
+        throw new CliError(`navigation failed: ${response.errorText}`);
+      }
+      const state = await waitReady(
+        cdp,
+        sessionId,
+        "load",
+        Math.max(deadline - Date.now(), 1000)
+      );
+      if (state == null) {
+        throw new CliError(`navigation did not reach load within ${timeoutMs / 1000}s`);
+      }
+    } else if (trigger === "reload") {
+      await cdp.send("Page.reload", {}, sessionId, 10000);
+      const state = await waitReady(
+        cdp,
+        sessionId,
+        "load",
+        Math.max(deadline - Date.now(), 1000)
+      );
+      if (state == null) {
+        throw new CliError(`navigation did not reach load within ${timeoutMs / 1000}s`);
+      }
+    } else {
+      await pageEval(cdp, sessionId, options.eval, {
+        timeoutMs: Math.max(deadline - Date.now(), 1000),
+      });
+    }
+
+    const networkIdle = await capture.waitForIdle(deadline);
+    await capture.finish(cdp, sessionId);
+    return {
+      action: "net",
+      trigger,
+      requested_url: trigger === "url" ? options.url : null,
+      filter: filter || null,
+      include_bodies: includeBodies,
+      max_body: maxBody,
+      timeout_s: timeoutMs / 1000,
+      elapsed_ms: Date.now() - startedAt,
+      network_idle: networkIdle,
+      ...capture.summary(),
+    };
+  });
+
+  if (!options.out) return result;
+  const outPath = path.resolve(options.out);
+  ensureDir(path.dirname(outPath));
+  writeJsonFile(outPath, result);
+  const { requests, ...summary } = result;
+  return { ...summary, out: outPath };
 }
 
 async function updateSessionTarget(session, targets) {
@@ -2272,6 +2644,9 @@ Usage:
   chromex click-at NAME X Y [--button left|right|middle] [--count N]
   chromex extract NAME --selector CSS [--attr NAME ...] [--limit N]
                    [--max-chars N]
+  chromex net NAME --url URL | --reload | --eval EXPRESSION
+                 [--filter TEXT] [--include-bodies] [--max-body N]
+                 [--out PATH] [--timeout SEC]
   chromex fill NAME REF TEXT
   chromex type NAME REF TEXT [--clear] [--submit]
   chromex press NAME KEY [--ref REF]
@@ -2306,6 +2681,11 @@ const CLI_OPTIONS = {
   file: { type: "string" },
   attr: { type: "string", multiple: true },
   limit: { type: "string" },
+  filter: { type: "string" },
+  reload: { type: "boolean" },
+  eval: { type: "string" },
+  "include-bodies": { type: "boolean" },
+  "max-body": { type: "string" },
   mitmx: { type: "boolean" },
   "mitmx-path": { type: "string" },
   "mitmx-script": { type: "string", multiple: true },
@@ -2380,6 +2760,9 @@ async function main() {
       return 0;
     case "extract":
       outputJson(await extractPage(options, rest));
+      return 0;
+    case "net":
+      outputJson(await netPage(options, rest));
       return 0;
     case "click":
       outputJson(await clickPage(options, rest));
