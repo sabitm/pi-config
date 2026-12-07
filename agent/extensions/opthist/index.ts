@@ -2,11 +2,12 @@
 // Pi's own compaction stays. The context event adds a note to the compaction summary that points to the database.
 // The main model saves one summary per row with row_summary, and reads history back with history_page and
 // history_open. Rows are not merged.
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { uuidv7 } from "@earendil-works/pi-ai";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { History, listSessions, resolveSession } from "./src/db.ts";
+import { DynamicBorder, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Container, Key, matchesKey, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
+import { deleteSession, History, listSessions, resolveSession, type SessionOverview, sessionDetails, sessionItem, sessionOverviews } from "./src/db.ts";
 import { addNote, type Entry, isUserStart, rowSummaryPrompt, rowSummarySaved, rowSummarySystemPrompt } from "./src/render.ts";
 import { openTool, pageTool, rowSummaryTool, sessionsTool } from "./src/tools.ts";
 
@@ -24,6 +25,51 @@ function parseLimit(args: string): number | undefined {
 }
 
 const textResult = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
+
+type SessionChoice = { action: "delete" | "details"; index: number } | null;
+
+// The /opthist-sessions list. Enter shows details, Ctrl-D asks to delete, Esc closes.
+function chooseSession(ctx: ExtensionContext, sessions: SessionOverview[], selected: number): Promise<SessionChoice> {
+	return ctx.ui.custom<SessionChoice>((tui, theme, _keybindings, done) => {
+		const items: SelectItem[] = sessions.map((session, index) => ({ value: String(index), ...sessionItem(session) }));
+		const labelWidth = Math.min(80, Math.max(...items.map((item) => item.label.length)) + 2);
+		const list = new SelectList(
+			items,
+			Math.min(items.length, 15),
+			{
+				selectedPrefix: (text) => theme.fg("accent", text),
+				selectedText: (text) => theme.fg("accent", text),
+				description: (text) => theme.fg("muted", text),
+				scrollInfo: (text) => theme.fg("dim", text),
+				noMatch: (text) => theme.fg("warning", text),
+			},
+			{ minPrimaryColumnWidth: labelWidth, maxPrimaryColumnWidth: labelWidth },
+		);
+		list.setSelectedIndex(Math.min(selected, items.length - 1));
+		list.onSelect = (item) => done({ action: "details", index: Number(item.value) });
+		list.onCancel = () => done(null);
+		const container = new Container();
+		container.addChild(new DynamicBorder((text) => theme.fg("accent", text)));
+		container.addChild(new Text(theme.fg("accent", theme.bold(`opthist sessions (${sessions.length})`))));
+		container.addChild(list);
+		container.addChild(new Text(theme.fg("dim", "up/down move, enter details, ctrl+d delete, esc close")));
+		container.addChild(new DynamicBorder((text) => theme.fg("accent", text)));
+		return {
+			capturesViewportInput: list.capturesViewportInput,
+			render: (width: number) => container.render(width),
+			invalidate: () => container.invalidate(),
+			handleInput(data: string) {
+				if (matchesKey(data, Key.ctrl("d"))) {
+					const item = list.getSelectedItem();
+					if (item) done({ action: "delete", index: Number(item.value) });
+					return;
+				}
+				list.handleInput(data);
+				tui.requestRender();
+			},
+		};
+	});
+}
 
 export default function opthist(pi: ExtensionAPI) {
 	let history: History | undefined;
@@ -118,6 +164,40 @@ export default function opthist(pi: ExtensionAPI) {
 		...sessionsTool,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			return textResult(listSessions(databaseDir, sync(ctx), params.page));
+		},
+	});
+
+	pi.registerCommand("opthist-sessions", {
+		description: "List the opthist session databases. Enter shows details, Ctrl-D deletes one.",
+		handler: async (_args, ctx) => {
+			if (!ctx.hasUI) return;
+			try {
+				let selected = 0;
+				for (;;) {
+					const sessions = sessionOverviews(databaseDir, sync(ctx));
+					const choice = await chooseSession(ctx, sessions, selected);
+					if (!choice) return;
+					selected = choice.index;
+					const session = sessions[choice.index];
+					if (choice.action === "details") {
+						ctx.ui.notify(sessionDetails(session), "info");
+						continue;
+					}
+					if (session.current) {
+						ctx.ui.notify("opthist-sessions: this session uses that database. It cannot be deleted here.", "warning");
+						continue;
+					}
+					const running = existsSync(`${session.path}-wal`)
+						? "\n\nA -wal file exists: another Pi process may still use this session. Its later writes will be lost."
+						: "";
+					const confirmed = await ctx.ui.confirm("Delete opthist database", `${sessionDetails(session)}${running}\n\nThis cannot be undone.`);
+					if (!confirmed) continue;
+					const files = deleteSession(session.path);
+					ctx.ui.notify(`opthist-sessions: deleted ${files.join(", ")}`, "info");
+				}
+			} catch (error) {
+				ctx.ui.notify(`opthist-sessions: ${error instanceof Error ? error.message : String(error)}`, "error");
+			}
 		},
 	});
 

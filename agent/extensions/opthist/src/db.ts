@@ -1,7 +1,7 @@
 // The SQLite history: every session entry, the row summaries, and the views that read the current branch.
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { clipMiddle, contextEdits, type Entry, entryMessage, entryText, oneLine, openToolName, pageToolName, paginate, serializeMessage, userPrefix } from "./render.ts";
@@ -10,6 +10,8 @@ export const pageRows = 20;
 export const partChars = 20000;
 const requestChars = 300;
 const firstRequestChars = 150;
+// Session IDs have the form 01a206fc-c00a-75fe-...: 13 characters keep the first two groups.
+const sessionIdChars = 13;
 const queryMaxRows = 100;
 const queryMaxChars = 20000;
 
@@ -87,39 +89,102 @@ export function resolveSession(value: string | undefined, current: { id: string;
 
 const changedAt = (path: string): number => Math.max(...[path, `${path}-wal`].filter(existsSync).map((file) => statSync(file).mtimeMs));
 
-// history_sessions: the current session first, then the other databases in dir by last change, newest first.
-// Only the databases on the requested page are opened.
-export function listSessions(dir: string, current: History, p = 1): string {
+export interface SessionInfo {
+	id: string;
+	cwd: string;
+	rows: number;
+	last: string;
+	// The first request on one line, up to the rows view's request length. Undefined when the session has no rows.
+	firstRequest?: string;
+}
+
+export type SessionOverview = { path: string; current: boolean } & ({ info: SessionInfo; error?: undefined } | { info?: undefined; error: string });
+
+function otherSessionPaths(dir: string, current: History): string[] {
 	const currentPath = resolve(current.path);
-	const others = (existsSync(dir) ? readdirSync(dir) : [])
+	return (existsSync(dir) ? readdirSync(dir) : [])
 		.filter((name) => name.endsWith(".sqlite"))
 		.map((name) => join(dir, name))
 		.filter((path) => resolve(path) !== currentPath)
 		.map((path) => ({ path, changed: changedAt(path) }))
 		.sort((a, b) => b.changed - a.changed)
 		.map(({ path }) => path);
+}
+
+function otherSession(path: string): SessionOverview {
+	try {
+		// A -wal file means a running Pi process, or one that stopped without a checkpoint: rows can be in it.
+		const other = new History(path, { readOnly: true, immutable: !existsSync(`${path}-wal`) });
+		try {
+			return { path, current: false, info: other.info() };
+		} finally {
+			other.close();
+		}
+	} catch (error) {
+		return { path, current: false, error: error instanceof Error ? error.message : String(error) };
+	}
+}
+
+// The current session first, then the other databases in dir by last change, newest first. It opens every database.
+export function sessionOverviews(dir: string, current: History): SessionOverview[] {
+	return [{ path: current.path, current: true, info: current.info() }, ...otherSessionPaths(dir, current).map(otherSession)];
+}
+
+function overviewLine(overview: SessionOverview): string {
+	if (!overview.info) return `${overview.path} | cannot read: ${overview.error}`;
+	const { id, cwd, rows, last, firstRequest } = overview.info;
+	return [
+		`${id}${overview.current ? " (this session)" : ""}`,
+		`cwd: ${cwd}`,
+		`${rows} rows`,
+		`last: ${last || "unknown"}`,
+		firstRequest === undefined
+			? "no rows"
+			: `first request: "${firstRequest.length > firstRequestChars ? `${firstRequest.slice(0, firstRequestChars)}...` : firstRequest}"`,
+	].join(" | ");
+}
+
+// /opthist-sessions list: a label column, and the first request as the description column.
+export function sessionItem(overview: SessionOverview): { label: string; description: string } {
+	if (!overview.info) return { label: basename(overview.path).slice(0, sessionIdChars), description: `cannot read: ${overview.error}` };
+	const { id, cwd, rows, last, firstRequest } = overview.info;
+	return {
+		label: `${id.slice(0, sessionIdChars).padEnd(sessionIdChars)}  ${(last || "unknown").padEnd(16)}  ${String(rows).padStart(4)} rows  ${basename(cwd)}${overview.current ? " (this session)" : ""}`,
+		description: firstRequest ?? "(no rows)",
+	};
+}
+
+export function sessionDetails(overview: SessionOverview): string {
+	if (!overview.info) return [`Database: ${overview.path}`, `Cannot read: ${overview.error}`].join("\n");
+	const { id, cwd, rows, last, firstRequest } = overview.info;
+	return [
+		`Session: ${id}${overview.current ? " (this session)" : ""}`,
+		`Database: ${overview.path}`,
+		`cwd: ${cwd}`,
+		`Rows: ${rows}`,
+		`Last entry: ${last ? `${last} UTC` : "unknown"}`,
+		`First request: ${firstRequest ?? "(no rows)"}`,
+	].join("\n");
+}
+
+// Deletes a database and its -wal and -shm files. Returns the files it deleted.
+export function deleteSession(path: string): string[] {
+	const files = [path, `${path}-wal`, `${path}-shm`].filter(existsSync);
+	for (const file of files) rmSync(file);
+	return files;
+}
+
+// history_sessions: the current session first, then the other databases in dir by last change, newest first.
+// Only the databases on the requested page are opened.
+export function listSessions(dir: string, current: History, p = 1): string {
+	const others = otherSessionPaths(dir, current);
 	const count = others.length + 1;
 	const pages = Math.ceil(count / pageRows);
 	if (!Number.isInteger(p) || p < 1 || p > pages) throw new Error(`Page ${p} does not exist. Pages: 1 (newest) to ${pages} (oldest).`);
 	const start = (p - 1) * pageRows;
 	const lines: string[] = [];
 	for (let i = start; i < Math.min(count, start + pageRows); i++) {
-		if (i === 0) {
-			lines.push(current.overview(true));
-			continue;
-		}
-		const path = others[i - 1];
-		try {
-			// A -wal file means a running Pi process, or one that stopped without a checkpoint: rows can be in it.
-			const other = new History(path, { readOnly: true, immutable: !existsSync(`${path}-wal`) });
-			try {
-				lines.push(other.overview(false));
-			} finally {
-				other.close();
-			}
-		} catch (error) {
-			lines.push(`${path} | cannot read: ${error instanceof Error ? error.message : String(error)}`);
-		}
+		lines.push(overviewLine(i === 0 ? { path: current.path, current: true, info: current.info() } : otherSession(others[i - 1])));
 	}
 	const label = [...(p === 1 ? ["newest"] : []), ...(p === pages ? ["oldest"] : [])].join(" and ");
 	const older = p < pages ? `Older sessions: page ${p + 1}.` : "No older sessions.";
@@ -210,19 +275,17 @@ export class History {
 		return `Session ${meta.get("session_id") ?? this.path} (cwd: ${meta.get("cwd") ?? "unknown"})`;
 	}
 
-	// One line for history_sessions.
-	overview(current: boolean): string {
+	info(): SessionInfo {
 		const meta = new Map(this.db.prepare("SELECT key, value FROM meta").all().map((row) => [String(row.key), String(row.value)]));
 		const last = this.db.prepare("SELECT MAX(timestamp) AS t FROM entries").get()?.t;
 		const first = this.db.prepare("SELECT request FROM rows WHERE row = 1").get();
-		const request = first ? oneLine(String(first.request ?? "")) : "";
-		return [
-			`${meta.get("session_id") ?? this.path}${current ? " (this session)" : ""}`,
-			`cwd: ${meta.get("cwd") ?? "unknown"}`,
-			`${this.rowCount()} rows`,
-			`last: ${timeOf(last) || "unknown"}`,
-			first ? `first request: "${request.length > firstRequestChars ? `${request.slice(0, firstRequestChars)}...` : request}"` : "no rows",
-		].join(" | ");
+		return {
+			id: meta.get("session_id") ?? this.path,
+			cwd: meta.get("cwd") ?? "unknown",
+			rows: this.rowCount(),
+			last: timeOf(last),
+			firstRequest: first ? oneLine(String(first.request ?? "")) : undefined,
+		};
 	}
 
 	rowCount(): number {

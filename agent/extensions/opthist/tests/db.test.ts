@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
-import { History, listSessions, resolveSession } from "../src/db.ts";
+import { deleteSession, History, listSessions, resolveSession, sessionDetails, sessionItem, sessionOverviews } from "../src/db.ts";
 import type { Entry } from "../src/render.ts";
 import { expect } from "./expect.ts";
 
@@ -289,5 +289,74 @@ describe("other sessions", () => {
 		const lines = listSessions(join(tmpdir(), "opthist-surely-missing-dir"), current).split("\n");
 		expect(lines[3]).toBe(":memory: (this session) | cwd: unknown | 0 rows | last: unknown | no rows");
 		current.close();
+	});
+});
+
+describe("opthist-sessions", () => {
+	const withDir = (run: (dir: string) => void) => {
+		const dir = mkdtempSync(join(tmpdir(), "opthist-"));
+		try {
+			run(dir);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	};
+	const closed = (path: string, id: string, cwd: string) => {
+		const h = new History(path);
+		h.sync([message("u1", null, "user", "first\nrequest"), message("a1", "u1", "assistant", text("done"))], "a1", { session_id: id, cwd });
+		h.close();
+	};
+
+	test("sessionOverviews puts this session first, then the others by last change, and keeps unreadable files", () => {
+		withDir((dir) => {
+			const current = new History(join(dir, "cur.sqlite"));
+			current.sync(entries(), "u3", { session_id: "01a206fc-c00a-75fe-9b64-67aceb1d306a", cwd: "/p/airouter" });
+			closed(join(dir, "old.sqlite"), "old-id", "/p/old");
+			closed(join(dir, "new.sqlite"), "new-id", "/p/new");
+			writeFileSync(join(dir, "broken.sqlite"), "not a database");
+			utimesSync(join(dir, "broken.sqlite"), 500, 500);
+			utimesSync(join(dir, "old.sqlite"), 1000, 1000);
+			utimesSync(join(dir, "new.sqlite"), 2000, 2000);
+			const list = sessionOverviews(dir, current);
+			expect(list.map((o) => [o.current, o.info?.id ?? "error"])).toEqual([
+				[true, "01a206fc-c00a-75fe-9b64-67aceb1d306a"],
+				[false, "new-id"],
+				[false, "old-id"],
+				[false, "error"],
+			]);
+			expect(sessionItem(list[0])).toEqual({
+				label: "01a206fc-c00a  2026-11-20 10:00     3 rows  airouter (this session)",
+				description: "first request",
+			});
+			expect(sessionItem(list[1])).toEqual({ label: "new-id         2026-11-20 10:00     1 rows  new", description: "first request" });
+			expect(sessionItem(list[3]).label).toBe("broken.sqlite");
+			expect(sessionItem(list[3]).description).toContain("cannot read: ");
+			expect(sessionDetails(list[1])).toBe(
+				`Session: new-id\nDatabase: ${join(dir, "new.sqlite")}\ncwd: /p/new\nRows: 1\nLast entry: 2026-11-20 10:00 UTC\nFirst request: first request`,
+			);
+			current.close();
+		});
+	});
+
+	test("sessionItem marks a session with no rows", () => {
+		const current = new History(":memory:");
+		expect(sessionItem(sessionOverviews("/opthist-surely-missing-dir", current)[0])).toEqual({
+			label: ":memory:       unknown              0 rows  unknown (this session)",
+			description: "(no rows)",
+		});
+		current.close();
+	});
+
+	test("deleteSession deletes the database with its -wal and -shm files", () => {
+		withDir((dir) => {
+			const path = join(dir, "s.sqlite");
+			for (const end of ["", "-wal", "-shm"]) writeFileSync(`${path}${end}`, "");
+			writeFileSync(join(dir, "keep.sqlite"), "");
+			expect(deleteSession(path)).toEqual([path, `${path}-wal`, `${path}-shm`]);
+			for (const end of ["", "-wal", "-shm"]) expect(existsSync(`${path}${end}`)).toBe(false);
+			expect(existsSync(join(dir, "keep.sqlite"))).toBe(true);
+			writeFileSync(path, "");
+			expect(deleteSession(path)).toEqual([path]);
+		});
 	});
 });
