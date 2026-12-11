@@ -37,14 +37,22 @@ CREATE TABLE IF NOT EXISTS row_summaries (
 	source TEXT NOT NULL DEFAULT 'model'
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-CREATE VIEW IF NOT EXISTS branch AS
+`;
+
+// UNION, not UNION ALL: a parent loop in stored data ends after one round instead of running forever.
+// temp: a read-only connection cannot change the stored views, so it reads through temporary ones, which SQLite
+// finds first. Databases from before this change still have UNION ALL views.
+const views = (temp: boolean) => {
+	const kind = temp ? "TEMP VIEW" : "VIEW";
+	return `
+CREATE ${kind} branch AS
 WITH RECURSIVE chain(id) AS (
 	SELECT value FROM meta WHERE key = 'leaf_id'
-	UNION ALL
+	UNION
 	SELECT e.parent_id FROM entries e JOIN chain c ON e.id = c.id WHERE e.parent_id IS NOT NULL
 )
 SELECT e.* FROM entries e JOIN chain c ON e.id = c.id ORDER BY e.seq;
-CREATE VIEW IF NOT EXISTS rows AS
+CREATE ${kind} rows AS
 WITH b AS (SELECT seq, id, type, role, timestamp, text, LAG(seq) OVER (ORDER BY seq) AS prev_seq FROM branch),
 starts AS (
 	SELECT seq, id, timestamp, text, ROW_NUMBER() OVER (ORDER BY seq) AS row, LEAD(prev_seq) OVER (ORDER BY seq) AS end_seq
@@ -55,6 +63,7 @@ SELECT s.row, s.id AS user_entry_id, s.timestamp, s.seq AS first_seq,
 	substr(s.text, ${userPrefix.length + 1}, ${requestChars}) AS request, r.summary
 FROM starts s LEFT JOIN row_summaries r ON r.user_entry_id = s.id;
 `;
+};
 
 const roleOf = (entry: Entry): string | null => {
 	if (entry.type === "message") return (entry.message as { role?: string } | undefined)?.role ?? null;
@@ -220,12 +229,15 @@ export class History {
 				this.db.close();
 				throw new Error(`${path} is not an opthist database.`);
 			}
+			this.db.exec(views(true));
 			return;
 		}
 		this.db = new DatabaseSync(path);
 		// WAL lets sqlite3 read while Pi writes.
 		if (path !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL");
 		this.db.exec(schema);
+		this.db.exec("DROP VIEW IF EXISTS rows; DROP VIEW IF EXISTS branch;");
+		this.db.exec(views(false));
 		// Databases created before the source column existed. Their summaries came from row_summary.
 		const columns = this.db.prepare("PRAGMA table_info(row_summaries)").all();
 		if (!columns.some((column) => column.name === "source")) this.db.exec("ALTER TABLE row_summaries ADD COLUMN source TEXT NOT NULL DEFAULT 'model'");

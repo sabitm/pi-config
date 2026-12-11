@@ -360,3 +360,47 @@ describe("opthist-sessions", () => {
 		});
 	});
 });
+
+describe("parent loops", () => {
+	const withDir = (run: (dir: string) => void) => {
+		const dir = mkdtempSync(join(tmpdir(), "opthist-"));
+		try {
+			run(dir);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	};
+
+	// b -> x -> u -> b, as an older adapter stored a continued session. The stored views are the old UNION ALL ones.
+	function loopDatabase(path: string) {
+		const h = new History(path);
+		h.sync([message("b", "x", "assistant", text("boundary")), message("u", "b", "user", "request"), message("x", "u", "assistant", text("copied"))], "x");
+		for (const name of ["branch", "rows"]) {
+			const sql = String(h.db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(name)!.sql);
+			h.db.exec(`DROP VIEW ${name}`);
+			h.db.exec(sql.replace(/\bUNION\b(?! ALL)/, "UNION ALL"));
+		}
+		h.close();
+	}
+
+	test("a read-only open reads an unrepaired database through loop-safe views", () => {
+		withDir((dir) => {
+			const path = join(dir, "loop.sqlite");
+			loopDatabase(path);
+			const other = new History(path, { readOnly: true, immutable: true });
+			expect(other.rowCount()).toBe(1);
+			other.close();
+		});
+	});
+
+	test("a writable open rebuilds the views with UNION", () => {
+		withDir((dir) => {
+			const path = join(dir, "loop.sqlite");
+			loopDatabase(path);
+			const h = new History(path);
+			expect(String(h.db.prepare("SELECT sql FROM sqlite_master WHERE name = 'branch'").get()!.sql)).not.toContain("UNION ALL");
+			expect(h.rowCount()).toBe(1);
+			h.close();
+		});
+	});
+});
