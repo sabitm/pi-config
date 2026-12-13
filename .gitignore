@@ -1,5 +1,6 @@
 **node_modules**
 /agent/sessions
+/agent/agents-path-state/
 /agent/trust.json
 /agent/auth.json
 /agent/bin
