@@ -21,13 +21,16 @@ type SessionIdentity = { id: string; file?: string };
 function setup(cwd: string, loadedFiles: ContextFiles, session: SessionIdentity = {
 	id: "first-session",
 	file: join(root, "first-session.jsonl"),
-}) {
+}, hasUI = true) {
 	const notifications: Array<{ message: string; level: string | undefined }> = [];
+	const dialogs: Array<{ title: string; options: string[] }> = [];
+	let choice: string | undefined;
 	let command!: RegisteredCommand["handler"];
 	let sessionStart!: ExtensionHandler<SessionStartEvent>;
 	let beforeAgentStart!: ExtensionHandler<BeforeAgentStartEvent>;
 	const ctx = {
 		cwd,
+		hasUI,
 		getSystemPromptOptions: () => ({ contextFiles: loadedFiles }),
 		sessionManager: {
 			getSessionFile: () => session.file,
@@ -35,7 +38,11 @@ function setup(cwd: string, loadedFiles: ContextFiles, session: SessionIdentity 
 		},
 		ui: {
 			notify: (message, level) => notifications.push({ message, level }),
-		} satisfies Pick<ExtensionUIContext, "notify">,
+			select: async (title, options) => {
+				dialogs.push({ title, options });
+				return choice;
+			},
+		} satisfies Pick<ExtensionUIContext, "notify" | "select">,
 	} as ExtensionCommandContext;
 
 	agentsPath({
@@ -51,7 +58,12 @@ function setup(cwd: string, loadedFiles: ContextFiles, session: SessionIdentity 
 
 	return {
 		notifications,
+		dialogs,
 		runCommand: (args: string) => command(args, ctx),
+		async runPicker(selection?: string) {
+			choice = selection;
+			await command("", ctx);
+		},
 		startSession: (reason: SessionStartEvent["reason"]) => sessionStart({ type: "session_start", reason }, ctx),
 		async startTurn(files = loadedFiles) {
 			const options: NormalizedBuildSystemPromptOptions = {
@@ -82,6 +94,7 @@ function setup(cwd: string, loadedFiles: ContextFiles, session: SessionIdentity 
 let root: string;
 let cwd: string;
 let alternate: string;
+let presetDir: string;
 let loadedFiles: ContextFiles;
 let previousAgentDir: string | undefined;
 
@@ -89,6 +102,7 @@ beforeEach(async () => {
 	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	root = await mkdtemp(join(tmpdir(), "pi-agents-path-"));
 	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	presetDir = join(root, "agent", "agents-path");
 	cwd = join(root, "project", "child");
 	await mkdir(cwd, { recursive: true });
 	alternate = join(cwd, "alternate instructions.md");
@@ -122,6 +136,84 @@ test("replaces only the global context entry and reports the selected path", asy
 
 	await pi.runCommand("reset");
 	expect(await pi.startTurn()).toEqual(defaults);
+});
+
+test("lists only top-level Markdown files, shows the current path, and saves the chosen preset", async () => {
+	await mkdir(join(presetDir, "nested.md"), { recursive: true });
+	const preset = join(presetDir, "Alpha instructions.MD");
+	await writeFile(join(presetDir, "zeta.md"), "Zeta instructions");
+	await writeFile(preset, "Alpha instructions");
+	await writeFile(join(presetDir, "notes.txt"), "Not a preset");
+	await writeFile(join(presetDir, "nested.md", "inner.md"), "Not a top-level preset");
+
+	const pi = setup(cwd, loadedFiles);
+	await pi.runPicker("Alpha instructions.MD");
+	expect(pi.dialogs).toEqual([{
+		title: `Select global instructions\nCurrent global instructions: ${loadedFiles[0].path}`,
+		options: ["Alpha instructions.MD", "zeta.md", "Use Pi's default"],
+	}]);
+	expect((await pi.startTurn()).contextFiles).toEqual([
+		{ path: preset, content: "Alpha instructions" },
+		...loadedFiles.slice(1),
+	]);
+
+	const reopened = setup(cwd, loadedFiles);
+	await reopened.startSession("resume");
+	await reopened.runPicker();
+	expect(reopened.dialogs[0].title).toContain(`Current global instructions: ${preset}`);
+	expect((await reopened.startTurn()).contextFiles[0].path).toBe(preset);
+});
+
+test("ignores cancellation or unlisted choices and saves a reset made in the picker", async () => {
+	await mkdir(presetDir, { recursive: true });
+	await writeFile(join(presetDir, "preset.md"), "Preset instructions");
+	const pi = setup(cwd, loadedFiles);
+	await pi.runCommand(alternate);
+
+	await pi.runPicker();
+	await pi.runPicker(alternate);
+	expect((await pi.startTurn()).contextFiles[0].path).toBe(alternate);
+
+	await pi.runPicker("Use Pi's default");
+	const reopened = setup(cwd, loadedFiles);
+	await reopened.startSession("startup");
+	expect((await reopened.startTurn()).contextFiles).toEqual(loadedFiles);
+});
+
+test("shows where to add presets when the directory is missing or empty", async () => {
+	const pi = setup(cwd, loadedFiles);
+	const expected = `Current global instructions: ${loadedFiles[0].path}\nNo presets found. Add Markdown files to ${presetDir}/.`;
+	await pi.runPicker();
+	expect(pi.notifications.at(-1)?.message).toBe(expected);
+
+	await mkdir(presetDir, { recursive: true });
+	await pi.runPicker();
+	expect(pi.notifications.at(-1)?.message).toBe(expected);
+	expect(pi.dialogs).toEqual([]);
+});
+
+test("shows the default path when the selected file is no longer readable", async () => {
+	await mkdir(presetDir, { recursive: true });
+	await writeFile(join(presetDir, "preset.md"), "Preset instructions");
+	const pi = setup(cwd, loadedFiles);
+	await pi.runCommand(alternate);
+	await rm(alternate);
+	await pi.runPicker();
+	expect(pi.dialogs[0].title).toContain(`Current global instructions: ${loadedFiles[0].path}\nUnavailable selection: ${alternate}`);
+});
+
+test("reports status without opening a picker when requested or when no UI is available", async () => {
+	await mkdir(presetDir, { recursive: true });
+	await writeFile(join(presetDir, "preset.md"), "Preset instructions");
+	const pi = setup(cwd, loadedFiles);
+	await pi.runCommand("status");
+	expect(pi.notifications.at(-1)?.message).toContain(loadedFiles[0].path);
+	expect(pi.dialogs).toEqual([]);
+
+	const noUI = setup(cwd, loadedFiles, undefined, false);
+	await noUI.runPicker();
+	expect(noUI.notifications.at(-1)?.message).toContain(loadedFiles[0].path);
+	expect(noUI.dialogs).toEqual([]);
 });
 
 test.each(["startup", "reload", "resume"] as const)(
@@ -230,6 +322,8 @@ test("does not inject context when Pi did not load a global file", async () => {
 		const pi = setup(cwd, files);
 		await pi.runCommand(alternate);
 		expect(pi.notifications.at(-1)?.level).toBe("warning");
+		await pi.runPicker();
+		expect(pi.dialogs).toEqual([]);
 		expect((await pi.startTurn()).contextFiles).toEqual(files);
 	}
 });

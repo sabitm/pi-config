@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
@@ -50,6 +50,7 @@ function writeSelection(file: string, path: string | undefined): void {
 
 export default function agentsPath(pi: ExtensionAPI) {
 	const agentDir = resolve(getAgentDir());
+	const presetDir = join(agentDir, "agents-path");
 	let selectedPath: string | undefined;
 
 	// Pi loads the global context directly from the agent directory, before project files.
@@ -65,6 +66,61 @@ export default function agentsPath(pi: ExtensionAPI) {
 		}
 		selectedPath = path;
 		return true;
+	}
+
+	function restoreDefault(ctx: ExtensionContext): void {
+		if (updateSelection(ctx)) {
+			ctx.ui.notify("Restored Pi's default global context for the next turn.", "info");
+		}
+	}
+
+	async function selectPath(ctx: ExtensionContext, path: string): Promise<void> {
+		try {
+			await readInstructions(path);
+		} catch (error) {
+			ctx.ui.notify(`Cannot read ${path}: ${(error as Error).message}`, "error");
+			return;
+		}
+		if (updateSelection(ctx, path)) {
+			ctx.ui.notify(`Global context for the next turn: ${path}`, "info");
+		}
+	}
+
+	async function pickPreset(ctx: ExtensionContext, defaultPath: string): Promise<void> {
+		let status = `Current global instructions: ${defaultPath}`;
+		const path = selectedPath;
+		if (path) {
+			try {
+				await readInstructions(path);
+				status = `Current global instructions: ${path}`;
+			} catch {
+				status += `\nUnavailable selection: ${path}`;
+			}
+		}
+
+		let names: string[];
+		try {
+			const entries = await readdir(presetDir, { withFileTypes: true });
+			names = entries
+				.filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".md"))
+				.map((entry) => entry.name)
+				.sort((a, b) => a.localeCompare(b));
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				ctx.ui.notify(`${status}\nCannot list ${presetDir}: ${(error as Error).message}`, "error");
+				return;
+			}
+			names = [];
+		}
+		if (names.length === 0) {
+			ctx.ui.notify(`${status}\nNo presets found. Add Markdown files to ${presetDir}/.`, "info");
+			return;
+		}
+
+		const defaultChoice = "Use Pi's default";
+		const choice = await ctx.ui.select(`Select global instructions\n${status}`, [...names, defaultChoice]);
+		if (choice === defaultChoice) restoreDefault(ctx);
+		else if (choice !== undefined && names.includes(choice)) await selectPath(ctx, join(presetDir, choice));
 	}
 
 	pi.on("session_start", (_event, ctx) => {
@@ -83,19 +139,17 @@ export default function agentsPath(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("agents-path", {
-		description: "Select a global context file for this session: <path>, status, or reset",
+		description: "Pick a global context file for this session, or use <path>, status, or reset",
 		handler: async (args, ctx) => {
 			const arg = args.trim();
 			if (arg === "reset") {
-				if (updateSelection(ctx)) {
-					ctx.ui.notify("Restored Pi's default global context for the next turn.", "info");
-				}
+				restoreDefault(ctx);
 				return;
 			}
 
 			const files = ctx.getSystemPromptOptions().contextFiles ?? [];
 			const defaultFile = files[globalIndex(files)];
-			if (!arg || arg === "status") {
+			if (arg === "status" || (!arg && !ctx.hasUI)) {
 				const status = selectedPath
 					? `Selected global context for this session: ${selectedPath}`
 					: defaultFile
@@ -109,16 +163,8 @@ export default function agentsPath(pi: ExtensionAPI) {
 				return;
 			}
 
-			const path = resolveSelection(arg, ctx.cwd);
-			try {
-				await readInstructions(path);
-			} catch (error) {
-				ctx.ui.notify(`Cannot read ${path}: ${(error as Error).message}`, "error");
-				return;
-			}
-			if (updateSelection(ctx, path)) {
-				ctx.ui.notify(`Global context for the next turn: ${path}`, "info");
-			}
+			if (!arg) await pickPreset(ctx, defaultFile.path);
+			else await selectPath(ctx, resolveSelection(arg, ctx.cwd));
 		},
 	});
 
