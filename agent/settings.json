@@ -1,5 +1,8 @@
 {
   "lastChangelogVersion": "1.12.0",
   "theme": "dark",
-  "tuiMode": "regular"
+  "tuiMode": "regular",
+  "packages": [
+    "npm:@avifen/computer-use-linux@0.7.77"
+  ]
 }
