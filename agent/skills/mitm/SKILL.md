@@ -33,7 +33,9 @@ For Airouter, choose the side to observe. Proxy the test client for client-to-Ai
 
 Start `"$mitm_tool" serve --json` as a managed background process. Wait for its complete readiness line before starting the client. Read `proxy_url`, `ca_cert`, `flows_jsonl`, and `flows_mitm` from that line. Configure the test client to use `proxy_url` and to trust the public `ca_cert` for HTTPS. Send `TERM` to the `mitm` process you started and wait for it to exit so the proxy can flush its files.
 
-For an interactive terminal app, use `ptyx` with `--mitmx`. To load a trusted local mock addon, pass `-s` to `mitm` before the `run` command separator or `--mitmx-script` to `ptyx spawn`. See the [ptyx skill](../../skills-ext/ptyx/SKILL.md).
+For an interactive terminal app, start `mitm serve --json` separately and launch the app with `termctrl`. Give the child the proxy address and CA from the readiness line. Stop the terminal session and then terminate and wait for the proxy process you started. A forced `termctrl stop` can leave a nested `mitm run` proxy listening. See the [Terminal Control skill](../terminal-control/SKILL.md) and the [OpenCode launch recipe](programs/opencode.md#launch-the-tui).
+
+To load a trusted local mock addon, pass `-s` to `mitm` before the `run` command separator or as an option to `serve`.
 
 ## Capture with agent-browser
 
