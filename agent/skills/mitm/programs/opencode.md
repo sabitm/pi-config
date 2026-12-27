@@ -7,8 +7,9 @@ controlled egress addon for the CLI and the TUI.
 ## Settings
 
 ```sh
-addon="$PWD/.pi/skills/mitmx/egress_impersonate.py"
-"$mitmx" serve --name opencode-mitm -s "$addon" \
+mitm_tool="$HOME/.pi/agent/skills/mitm/mitm"
+addon="${mitm_tool%/*}/egress_impersonate.py"
+"$mitm_tool" serve --name opencode-mitm -s "$addon" \
   --set connection_strategy=lazy \
   --set upstream_cert=false \
   --set egress_mode=remote \

@@ -8,7 +8,7 @@
 # ]
 # ///
 """
-mitmx - a small, draft wrapper around mitmproxy/mitmdump.
+mitm - a wrapper around mitmproxy/mitmdump.
 
 Goals:
   * Make mitmdump feel closer to HTTP Toolkit for common Linux CLI work.
@@ -20,8 +20,8 @@ Goals:
 The wrapper itself uses only the standard library. Its runtime
 dependencies (mitmproxy for mitmdump, plus curl_cffi/wreq for the
 bundled egress addon) are declared in the PEP 723 block above and are
-provisioned automatically by uv. Run `./mitmx` or
-`uv run --script ./mitmx`. It shells out to mitmdump and, when asked, to
+provisioned automatically by uv. Run `./mitm` or
+`uv run --script ./mitm`. It shells out to mitmdump and, when asked, to
 certutil / the OS trust-store tools.
 """
 
@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
-APP = "mitmx"
+APP = "mitm"
 CERT_NAME = "mitmproxy-ca-cert.pem"
 CERT_NICKNAME = "mitmx"
 PROXY_ENV_KEYS = [
@@ -62,138 +62,15 @@ PROXY_ENV_KEYS = [
     "NODE_EXTRA_CA_CERTS",
     "GIT_SSL_CAINFO",
     "PIP_CERT",
+    "MITM_PROXY_URL",
+    "MITM_CA_CERT",
+    "MITM_SESSION_DIR",
+    "MITM_FLOWS_JSONL",
     "MITMX_PROXY_URL",
     "MITMX_CA_CERT",
     "MITMX_SESSION_DIR",
     "MITMX_FLOWS_JSONL",
 ]
-
-JSONL_ADDON = r'''
-import json
-import os
-import time
-from mitmproxy import http
-
-_path = os.environ.get("MITMX_JSONL_PATH")
-
-def _write(event):
-    if not _path:
-        return
-    event.setdefault("ts", time.time())
-    try:
-        with open(_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
-    except Exception:
-        pass
-
-def _length(headers, raw):
-    try:
-        value = headers.get("content-length")
-        if value:
-            return int(value)
-    except Exception:
-        pass
-    if raw is None:
-        return None
-    try:
-        return len(raw)
-    except Exception:
-        return None
-
-def _egress(flow: http.HTTPFlow):
-    return {
-        key[len("egress_"):]: value
-        for key, value in flow.metadata.items()
-        if key.startswith("egress_")
-    }
-
-
-def _original(flow: http.HTTPFlow, field, default):
-    return flow.metadata.get(f"egress_original_{field}", default)
-
-
-def request(flow: http.HTTPFlow):
-    req = flow.request
-    _write({
-        "event": "request",
-        "id": flow.id,
-        "method": req.method,
-        "url": req.pretty_url,
-        "host": req.pretty_host,
-        "path": req.path,
-        "http_version": req.http_version,
-        "content_type": req.headers.get("content-type"),
-        "request_bytes": _length(req.headers, req.raw_content),
-    })
-
-def responseheaders(flow: http.HTTPFlow):
-    if flow.response is None or not flow.metadata.get("egress_stream"):
-        return
-    req = flow.request
-    res = flow.response
-    flow.metadata["jsonl_response_start"] = time.time()
-    _write({
-        "event": "response_start",
-        "id": flow.id,
-        "method": req.method,
-        "url": _original(flow, "url", req.pretty_url),
-        "host": _original(flow, "host", req.pretty_host),
-        "path": _original(flow, "path", req.path),
-        "status_code": res.status_code,
-        "content_type": res.headers.get("content-type"),
-    })
-
-
-def response(flow: http.HTTPFlow):
-    if flow.response is None:
-        return
-    res = flow.response
-    req = flow.request
-    event = {
-        "event": "response",
-        "id": flow.id,
-        "method": req.method,
-        "url": _original(flow, "url", req.pretty_url),
-        "host": _original(flow, "host", req.pretty_host),
-        "path": _original(flow, "path", req.path),
-        "status_code": res.status_code,
-        "reason": res.reason,
-        "content_type": res.headers.get("content-type"),
-        "response_bytes": _length(res.headers, res.raw_content),
-    }
-    started = flow.metadata.get("jsonl_response_start")
-    if started is not None:
-        event["streamed"] = True
-        event["duration_ms"] = round((time.time() - started) * 1000)
-        req_start = getattr(req, "timestamp_start", None)
-        if req_start:
-            event["time_to_first_byte_ms"] = round((started - req_start) * 1000)
-    egress = _egress(flow)
-    if egress:
-        event["egress"] = egress
-    _write(event)
-
-def error(flow: http.HTTPFlow):
-    if flow.error is None:
-        return
-    request = flow.request
-    event = {
-        "event": "error",
-        "id": flow.id,
-        "url": _original(flow, "url", request.pretty_url) if request else None,
-        "host": _original(flow, "host", request.pretty_host) if request else None,
-        "path": _original(flow, "path", request.path) if request else None,
-        "error": str(flow.error),
-    }
-    if flow.metadata.get("egress_stream") and flow.metadata.get("jsonl_response_start"):
-        event["streamed"] = True
-        event["stream_truncated"] = True
-    egress = _egress(flow)
-    if egress:
-        event["egress"] = egress
-    _write(event)
-'''
-
 
 class MitmxError(RuntimeError):
     pass
@@ -214,7 +91,7 @@ def which(name: str) -> Optional[str]:
 
 
 def default_confdir() -> Path:
-    raw = os.environ.get("MITMX_CONFDIR")
+    raw = os.environ.get("MITM_CONFDIR") or os.environ.get("MITMX_CONFDIR")
     if raw:
         return Path(raw).expanduser()
     return Path.home() / ".mitmproxy"
@@ -228,8 +105,8 @@ def state_home() -> Path:
 
 
 def sanitize_name(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", name.strip())
-    return cleaned.strip("-") or "session"
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", name.strip()).strip("-")
+    return "session" if cleaned in {"", ".", ".."} else cleaned
 
 
 def free_port(host: str) -> int:
@@ -294,8 +171,8 @@ def ensure_ca(confdir: Path, timeout: float = 15.0) -> Path:
     mitmdump = which("mitmdump")
     if not mitmdump:
         raise MitmxError(
-            "mitmdump was not found. Run mitmx through uv (`./mitmx` or "
-            "`uv run --script ./mitmx`) so it provisions mitmproxy, or install "
+            "mitmdump was not found. Run mitm through uv (`./mitm` or "
+            "`uv run --script ./mitm`) so it provisions mitmproxy, or install "
             "mitmproxy on PATH yourself."
         )
 
@@ -348,7 +225,7 @@ def ca_spki_base64(ca_cert: Path) -> str:
     except ImportError as exc:
         raise MitmxError(
             "cryptography is required to compute the Chromium CA pin; "
-            "run mitmx through uv so dependencies are provisioned"
+            "run mitm through uv so dependencies are provisioned"
         ) from exc
     try:
         cert = x509.load_pem_x509_certificate(ca_cert.read_bytes())
@@ -476,7 +353,7 @@ class ProxySession:
         self.log_path = self.state_dir / "mitmdump.log"
         self.flows_path = self.state_dir / "flows.mitm"
         self.jsonl_path = self.state_dir / "flows.jsonl"
-        self.addon_path = self.state_dir / "mitmx_jsonl_addon.py"
+        self.addon_path = Path(__file__).resolve().with_name("mitm_capture_log.py")
         self.ca_cert = self.confdir / CERT_NAME
         display_host = "127.0.0.1" if self.host in {"0.0.0.0", "::"} else self.host
         self.proxy_url = f"http://{display_host}:{self.port}"
@@ -506,10 +383,9 @@ class ProxySession:
         return cmd
 
     def __enter__(self) -> "ProxySession":
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.confdir.mkdir(parents=True, exist_ok=True)
-        self.addon_path.write_text(JSONL_ADDON, encoding="utf-8")
-        self.jsonl_path.touch(exist_ok=True)
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.confdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.jsonl_path.touch(mode=0o600, exist_ok=True)
 
         if self.dry_run:
             self.write_session_json()
@@ -518,17 +394,18 @@ class ProxySession:
         mitmdump = which("mitmdump")
         if not mitmdump:
             raise MitmxError(
-                "mitmdump was not found. Run mitmx through uv (`./mitmx` or "
-                "`uv run --script ./mitmx`) so it provisions mitmproxy, or install "
+                "mitmdump was not found. Run mitm through uv (`./mitm` or "
+                "`uv run --script ./mitm`) so it provisions mitmproxy, or install "
                 "mitmproxy on PATH yourself."
             )
 
         self._log_handle = open(self.log_path, "wb")
         mitm_env = os.environ.copy()
         mitm_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        mitm_env["MITMX_JSONL_PATH"] = str(self.jsonl_path)
-        mitm_env["MITMX_SESSION_DIR"] = str(self.state_dir)
-        mitm_env["MITMX_CA_CERT"] = str(self.ca_cert)
+        for prefix in ("MITM", "MITMX"):
+            mitm_env[f"{prefix}_JSONL_PATH"] = str(self.jsonl_path)
+            mitm_env[f"{prefix}_SESSION_DIR"] = str(self.state_dir)
+            mitm_env[f"{prefix}_CA_CERT"] = str(self.ca_cert)
         self.proc = subprocess.Popen(
             self.mitmdump_cmd(),
             stdout=self._log_handle,  # type: ignore[arg-type]
@@ -672,11 +549,12 @@ class ProxySession:
             "PIP_CERT",
         ]:
             env[key] = ca
-        env["MITMX_PROXY_URL"] = self.proxy_url
-        env["MITMX_CA_CERT"] = ca
-        env["MITMX_SESSION_DIR"] = str(self.state_dir)
-        env["MITMX_FLOWS_JSONL"] = str(self.jsonl_path)
-        env["MITMX_JSONL_PATH"] = str(self.jsonl_path)
+        for prefix in ("MITM", "MITMX"):
+            env[f"{prefix}_PROXY_URL"] = self.proxy_url
+            env[f"{prefix}_CA_CERT"] = ca
+            env[f"{prefix}_SESSION_DIR"] = str(self.state_dir)
+            env[f"{prefix}_FLOWS_JSONL"] = str(self.jsonl_path)
+            env[f"{prefix}_JSONL_PATH"] = str(self.jsonl_path)
         self._maybe_java_truststore(env)
         return env
 
@@ -704,8 +582,25 @@ def strip_remainder(cmd: Sequence[str]) -> list[str]:
     if result and result[0] == "--":
         result = result[1:]
     if not result:
-        raise MitmxError("missing command. Example: mitmx run -- curl https://example.com")
+        raise MitmxError("missing command. Example: mitm run -- curl https://example.com")
     return result
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    from mitmproxy.exceptions import FlowReadException
+
+    # The launcher lives beside the skill files, so keep compiled modules out of that directory.
+    sys.dont_write_bytecode = True
+    from mitm_capture import export_har
+
+    output = args.har.expanduser()
+    try:
+        count = export_har(args.capture.expanduser(), output, include_bodies=args.include_bodies,
+                           include_secrets=args.include_secrets)
+    except (FlowReadException, OSError, ValueError) as exc:
+        raise MitmxError(str(exc)) from exc
+    eprint(f"{APP}: exported {count} HTTP flows to {output}")
+    return 0
 
 
 def cmd_ca_path(args: argparse.Namespace) -> int:
@@ -783,7 +678,7 @@ def cmd_shell(args: argparse.Namespace) -> int:
             print(json.dumps({"proxy_url": session.proxy_url, "env": session.public_env(), "shell": shell_path}, indent=2))
             return 0
         env = session.env()
-        env["MITMX_SHELL"] = "1"
+        env["MITM_SHELL"] = env["MITMX_SHELL"] = "1"
         if not args.quiet:
             eprint(f"{APP}: starting intercepted shell {shell_path}; exit the shell to stop mitmdump")
         try:
@@ -916,7 +811,7 @@ def build_parser() -> argparse.ArgumentParser:
     proxy_parent.add_argument("--confdir", type=Path, default=default_confdir(), help="mitmproxy config/CA directory (default: ~/.mitmproxy)")
     proxy_parent.add_argument("--host", default="127.0.0.1", help="mitmdump listen host")
     proxy_parent.add_argument("--port", type=int, default=0, help="mitmdump listen port (0 = pick a free port)")
-    proxy_parent.add_argument("--name", help="session name under the mitmx state directory")
+    proxy_parent.add_argument("--name", help="session name under the mitm state directory")
     proxy_parent.add_argument("-s", "--script", action="append", default=[], help="extra mitmproxy addon script; may be repeated")
     proxy_parent.add_argument("--set", dest="mitm_set", action="append", default=[], help="mitmproxy --set option; may be repeated")
     proxy_parent.add_argument("--extra-arg", action="append", default=[], help="extra raw mitmdump argument; may be repeated")
@@ -959,6 +854,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--browser", choices=["auto", "chromium", "chrome", "brave", "firefox"], default="auto")
     p.add_argument("url", nargs="?", default="about:blank")
     p.set_defaults(func=cmd_browser)
+
+    p = sub.add_parser("export", help="export a saved capture as HAR with credential redaction")
+    p.add_argument("capture", type=Path, help="path to a saved flows.mitm capture")
+    p.add_argument("--har", type=Path, required=True, help="path to write the HAR")
+    p.add_argument("--include-bodies", action="store_true", help="include captured bodies and WebSocket messages")
+    p.add_argument("--include-secrets", action="store_true", help="include bodies and original credential values")
+    p.set_defaults(func=cmd_export)
 
     return parser
 
