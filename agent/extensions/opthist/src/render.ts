@@ -3,6 +3,7 @@
 export const rowSummaryToolName = "row_summary";
 export const pageToolName = "history_page";
 export const openToolName = "history_open";
+export const searchToolName = "history_search";
 export const sessionsToolName = "history_sessions";
 export const summaryMaxChars = 1500;
 export const rowSummaryContent = `Write: the request, what you did, the results, exact values (paths, versions, numbers, names), and decisions with their reasons. At most ${summaryMaxChars} characters.`;
@@ -11,7 +12,7 @@ export const rowSummaryGuideline = `Before you write your last message of the tu
 // shows twice.
 export const rowSummarySaved = (row: number | undefined) =>
 	`Saved the summary of row #${row}. Now write your message to the user. If you already wrote it, do not repeat it.`;
-const historyTools = new Set([pageToolName, openToolName]);
+const historyTools = new Set([pageToolName, openToolName, searchToolName]);
 
 type Part = { type: string; text?: string; name?: string; arguments?: unknown };
 export type Message = {
@@ -121,6 +122,31 @@ export function serializeMessage(message: Message, toolResultMax?: number, showI
 	}
 }
 
+export type SearchDoc = { kind: string; item: number | null; text: string };
+
+// Copies of other rows. In search results they would push out the original text.
+const unsearchedTools = new Set([...historyTools, rowSummaryToolName, sessionsToolName]);
+
+// The searchable texts of one message. firstItem is the number of its first item: the numbers must match history_open.
+export function searchDocs(message: Message, firstItem: number): { docs: SearchDoc[]; nextItem: number } {
+	const docs: SearchDoc[] = [];
+	const add = (labelled: string, item: number | null) => {
+		const match = /^\[([^\]]*)\]: ([\s\S]*)$/.exec(labelled);
+		if (match?.[2].trim()) docs.push({ kind: match[1], item, text: match[2] });
+	};
+	let nextItem = firstItem;
+	const rest = serializeMessage(message, undefined, (label, text) => {
+		const item = nextItem++;
+		const tool = /^\[Tool (?:call|result) (.*)\]: $/.exec(label)?.[1];
+		if (tool === undefined || !unsearchedTools.has(tool)) add(`${label}${text}`, item);
+		return "";
+	});
+	if (message.role === "assistant") {
+		add(serializeMessage({ ...message, content: Array.isArray(message.content) ? message.content.filter((part) => part.type !== "toolCall") : [] }), null);
+	} else if (message.role !== "toolResult" && message.role !== "bashExecution") add(rest, null);
+	return { docs, nextItem };
+}
+
 export type Edits = Map<string, { content: unknown } | null>;
 
 export function contextEdits(entries: Entry[]): Edits {
@@ -178,6 +204,7 @@ export function noteText(path: string, databaseDir?: string): string {
 		`Your full history is in the SQLite database ${path}. It is the single source of truth: it has every message of this session, also the messages before this summary. The summary above is incomplete.`,
 		`- ${pageToolName} shows row summaries, 20 rows per page, newest first. A row is one user request and the work done for it. Read page 1, then page 2 and later, until you have what you need. Use row numbers (#N) to refer to rows: page contents move when new rows arrive.`,
 		`- ${openToolName} shows the raw messages of one row. Use it when a summary is not enough.`,
+		`- ${searchToolName} finds rows by keyword. Use it when you know a word but not the row.`,
 		...(databaseDir
 			? [
 					`- Other sessions have their own databases: ${databaseDir}/<session ID>.sqlite. Read them with the session parameter of ${pageToolName} and ${openToolName}, or with sqlite3 on that path. Do not look for another session's rows in this database.`,

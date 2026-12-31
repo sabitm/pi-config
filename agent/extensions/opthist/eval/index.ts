@@ -16,7 +16,7 @@ import { Type } from "typebox";
 import { History, pageRows } from "../src/db.ts";
 import { addUsage, completeJson, type Complete } from "../src/llm.ts";
 import { addNote, clipMiddle, contextEdits, entryMessage, fileOpsOf, isUserStart, rowSummaryPrompt, rowSummarySystemPrompt, serializeMessage, type Entry as RenderEntry } from "../src/render.ts";
-import { openTool, pageTool } from "../src/tools.ts";
+import { openTool, pageTool, searchTool } from "../src/tools.ts";
 import {
 	answerSystemPrompt,
 	answerUserPrompt,
@@ -41,7 +41,7 @@ const rowMaxChars = 200000;
 const notePath = "history.sqlite";
 
 // Pi puts tool guidelines in the live system prompt, so the eval adds them too.
-const guidelines = [...pageTool.promptGuidelines, ...openTool.promptGuidelines];
+const guidelines = [...pageTool.promptGuidelines, ...openTool.promptGuidelines, ...searchTool.promptGuidelines];
 
 const sqlTool = {
 	name: "sql",
@@ -218,6 +218,7 @@ async function runEval(options: Options, ctx: ExtensionContext, signal: AbortSig
 	const runTool = (history: History, name: string, args: Record<string, unknown>): string => {
 		if (name === pageTool.name) return history.page(typeof args.page === "number" ? args.page : undefined);
 		if (name === openTool.name) return history.open(Number(args.row), typeof args.part === "number" ? args.part : 1, typeof args.item === "number" ? args.item : undefined);
+		if (name === searchTool.name) return history.search(String(args.query ?? ""));
 		if (name === sqlTool.name) return history.query(String(args.query ?? ""));
 		throw new Error(`unknown tool ${name}`);
 	};
@@ -226,6 +227,7 @@ async function runEval(options: Options, ctx: ExtensionContext, signal: AbortSig
 		const tools = [
 			{ name: pageTool.name, description: pageTool.description, parameters: pageTool.parameters },
 			{ name: openTool.name, description: openTool.description, parameters: openTool.parameters },
+			{ name: searchTool.name, description: searchTool.description, parameters: searchTool.parameters },
 			sqlTool,
 		];
 		const messages: Message[] = [{ role: "user", content: [{ type: "text", text: user }], timestamp: Date.now() }];

@@ -6,6 +6,7 @@ describe("serializeMessage", () => {
 	test("leaves out history tool output and keeps other tool output", () => {
 		const result = (toolName: string) => ({ role: "toolResult", toolName, content: [{ type: "text", text: "rows" }] });
 		expect(serializeMessage(result("history_page"))).toBe("[Tool result history_page]: [history output omitted]");
+		expect(serializeMessage(result("history_search"))).toBe("[Tool result history_search]: [history output omitted]");
 		expect(serializeMessage(result("history_open"))).toBe("[Tool result history_open]: [history output omitted]");
 		expect(serializeMessage(result("bash"))).toBe("[Tool result bash]: rows");
 	});
@@ -31,6 +32,7 @@ describe("addNote", () => {
 		expect(result[1]).toBe(messages[1]);
 		expect(messages[0].summary).toBe("S");
 		expect(noteText("/db")).toContain("sqlite3 /db");
+		expect(noteText("/db")).toContain("history_search finds rows by keyword");
 		expect(noteText("/db")).toContain("Read page 1, then page 2 and later");
 		expect(noteText("/db")).toContain("Before your first query, read the schema: SELECT name, sql FROM sqlite_master");
 	});

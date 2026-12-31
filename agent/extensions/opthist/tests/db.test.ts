@@ -434,3 +434,60 @@ describe("parent loops", () => {
 		});
 	});
 });
+
+describe("search", () => {
+	const tool = (name: string, args: unknown) => ({ type: "toolCall", name, arguments: args });
+	const build = () => {
+		const h = new History(":memory:");
+		h.sync(
+			[
+				message("u1", null, "user", "why does login fail"),
+				message("a1", "u1", "assistant", [...text("The WWW-Authenticate header is missing."), tool("history_page", { page: 1 }), tool("run", { command: "curl example" })]),
+				message("t0", "a1", "toolResult", text("copied zebra rows"), { toolName: "history_page" }),
+				message("t1", "t0", "toolResult", text(`${"x ".repeat(2000)}zebra found`), { toolName: "run" }),
+				message("a2", "t1", "assistant", [tool("row_summary", { summary: "giraffe" })]),
+				message("u2", "a2", "user", "opening the zebra pane"),
+				message("a3", "u2", "assistant", text("done")),
+				message("u3", "a3", "user", "find the zebra"),
+			],
+			"u3",
+		);
+		h.setSummary("u1", "Fixed the login header", "model");
+		return h;
+	};
+
+	test("shows row and item numbers that history_open accepts", () => {
+		const h = build();
+		const found = h.search("zebra", true);
+		expect(found).toContain("2 rows have at least one of the words, best first. Use history_open");
+		expect(found).toContain("  item 3, Tool result run: ...");
+		expect(found).toContain("zebra found");
+		expect(found).toContain("  User: opening the zebra pane");
+		expect(h.open(1, 1, 3)).toContain("zebra found");
+		expect(found).not.toContain("copied");
+		expect(found).not.toContain("#3");
+		expect(h.search("zebra")).toContain("#3");
+	});
+
+	test("matches any word, word forms, summaries, and quoted phrases, and leaves out row_summary calls", () => {
+		const h = build();
+		expect(h.search("opened panes elephant")).toContain("#2");
+		expect(h.search("fixing")).toContain("  Summary: Fixed the login header");
+		expect(h.search("www-authenticate")).toContain("  Assistant: The WWW-Authenticate header");
+		expect(h.search('"header is missing"')).toContain("#1");
+		expect(h.search('"missing is header"')).toContain("No row matches.");
+		expect(h.search("giraffe")).toContain("No row matches.");
+		expect(h.search('AND (zebra* OR "')).toContain("#2");
+		expect(() => h.search(' " * ')).toThrow("The query has no words.");
+	});
+
+	test("shows at most 10 rows and 3 matches for each row", () => {
+		const h = new History(":memory:");
+		const entries = Array.from({ length: 60 }, (_, i) => message(`e${i}`, i ? `e${i - 1}` : null, i % 5 ? "assistant" : "user", i % 5 ? text("zebra") : "zebra"));
+		h.sync(entries, "e59");
+		const found = h.search("zebra");
+		expect(found).toContain("12 rows have at least one of the words, best 10 shown");
+		expect(found.match(/^#/gm)!.length).toBe(10);
+		expect(found.match(/^  /gm)!.length).toBe(30);
+	});
+});

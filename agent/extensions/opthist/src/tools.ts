@@ -1,6 +1,6 @@
 // Tool definitions shared by the extension and the eval.
 import { Type } from "typebox";
-import { itemMaxChars, openToolName, pageToolName, rowSummaryGuideline, rowSummaryToolName, sessionsToolName, summaryMaxChars } from "./render.ts";
+import { itemMaxChars, openToolName, pageToolName, rowSummaryGuideline, rowSummaryToolName, searchToolName, sessionsToolName, summaryMaxChars } from "./render.ts";
 
 const sessionParameter = Type.Optional(
 	Type.String({ description: "Session ID, a unique start of one, or a path to an opthist .sqlite file. Leave empty for this session." }),
@@ -54,6 +54,21 @@ export const openTool = {
 		row: Type.Integer({ minimum: 1, description: "Row number, for example 12 for #12." }),
 		item: Type.Optional(Type.Integer({ minimum: 1, description: "Item number from a cut text. Shows only that tool call or tool result, in full." })),
 		part: Type.Optional(Type.Integer({ minimum: 1, description: "Part number. Default 1." })),
+		session: sessionParameter,
+	}),
+};
+
+export const searchTool = {
+	name: searchToolName,
+	label: "History search",
+	description: "Search the messages, summaries, tool calls, and tool results of a session by keyword. Shows the best 10 rows, with row and item numbers for history_open. Rows that match more words rank higher. It finds words, not parts of words or meaning: add synonyms. Put a phrase in double quotes.",
+	promptSnippet: "Find rows in the history database by keyword",
+	promptGuidelines: [
+		`Use ${searchToolName} when you know a word but not the row, for example when the user says "you said earlier". Query the database with SQL only when the history tools are not enough.`,
+		sessionGuideline,
+	],
+	parameters: Type.Object({
+		query: Type.String({ description: "Words to find, for example: WWW-Authenticate browser client." }),
 		session: sessionParameter,
 	}),
 };

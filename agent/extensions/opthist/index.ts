@@ -1,7 +1,7 @@
 // Copies every session entry into one SQLite database per session, the single source of truth for the history.
 // Pi's own compaction stays. The context event adds a note to the compaction summary that points to the database.
-// The main model saves one summary per row with row_summary, and reads history back with history_page and
-// history_open. Rows are not merged.
+// The main model saves one summary per row with row_summary, and reads history back with history_page,
+// history_search, and history_open. Rows are not merged.
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { uuidv7 } from "@earendil-works/pi-ai";
@@ -9,7 +9,7 @@ import { DynamicBorder, getAgentDir, type ExtensionAPI, type ExtensionContext } 
 import { Container, Key, matchesKey, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
 import { deleteSession, History, listSessions, resolveSession, type SessionOverview, sessionDetails, sessionItem, sessionOverviews } from "./src/db.ts";
 import { addNote, type Entry, isUserStart, rowSummaryPrompt, rowSummarySaved, rowSummarySystemPrompt } from "./src/render.ts";
-import { openTool, pageTool, rowSummaryTool, sessionsTool } from "./src/tools.ts";
+import { openTool, pageTool, rowSummaryTool, searchTool, sessionsTool } from "./src/tools.ts";
 
 const databaseDir = join(getAgentDir(), "opthist");
 const backfillToolResultChars = 2000;
@@ -157,6 +157,14 @@ export default function opthist(pi: ExtensionAPI) {
 		...openTool,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			return textResult(readHistory(ctx, params.session, (target) => target.open(params.row, params.part ?? 1, params.item)));
+		},
+	});
+
+	pi.registerTool({
+		...searchTool,
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			// The newest row of this session holds the request that led to the search.
+			return textResult(readHistory(ctx, params.session, (target) => target.search(params.query, target === history)));
 		},
 	});
 

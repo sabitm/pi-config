@@ -4,10 +4,15 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { clipMiddle, contextEdits, cutItem, type Entry, entryMessage, entryText, oneLine, openToolName, pageToolName, paginate, serializeMessage, type ShowItem, userPrefix } from "./render.ts";
+import { clipMiddle, contextEdits, cutItem, type Entry, entryMessage, entryText, oneLine, openToolName, pageToolName, paginate, searchDocs, serializeMessage, type ShowItem, userPrefix } from "./render.ts";
 
 export const pageRows = 20;
 export const partChars = 20000;
+const searchRows = 10;
+const searchHits = 3;
+const searchRequestChars = 150;
+const snippetTokens = 32;
+const snippetChars = 300;
 const requestChars = 300;
 const firstRequestChars = 150;
 // Session IDs have the form 01a206fc-c00a-75fe-...: 13 characters keep the first two groups.
@@ -348,6 +353,62 @@ export class History {
 			.map((message) => (message ? serializeMessage(message, toolResultMax, showItem) : ""))
 			.filter(Boolean)
 			.join("\n\n");
+	}
+
+	// The best rows for a query, by keyword rank (FTS5 bm25). Any word can match, so a row does not need all of them.
+	// The index is built in memory for each call: a read-only database cannot store one.
+	search(query: string, skipNewest = false): string {
+		const terms = [...query.matchAll(/"([^"]+)"|[^\s"]+/g)].map((match) => match[1] ?? match[0]).filter((term) => /[\p{L}\p{N}]/u.test(term));
+		if (terms.length === 0) throw new Error("The query has no words.");
+		const rows = this.db.prepare("SELECT row, timestamp, first_seq, last_seq, request, summary FROM rows ORDER BY row").all();
+		if (skipNewest) rows.pop();
+		const entries = this.db.prepare("SELECT seq, json FROM branch").all();
+		const edits = contextEdits(this.db.prepare("SELECT json FROM branch WHERE type = 'context_edit'").all().map((r) => JSON.parse(String(r.json)) as Entry));
+		const index = new DatabaseSync(":memory:");
+		try {
+			index.exec("CREATE VIRTUAL TABLE docs USING fts5(text, kind UNINDEXED, item UNINDEXED, row UNINDEXED, tokenize = 'porter unicode61'); BEGIN");
+			const insert = index.prepare("INSERT INTO docs (text, kind, item, row) VALUES (?, ?, ?, ?)");
+			let at = 0;
+			for (const row of rows) {
+				if (row.summary) insert.run(String(row.summary), "Summary", null, row.row);
+				let nextItem = 1;
+				while (at < entries.length && Number(entries[at].seq) < Number(row.first_seq)) at++;
+				for (; at < entries.length && Number(entries[at].seq) <= Number(row.last_seq); at++) {
+					const entry = JSON.parse(String(entries[at].json)) as Entry;
+					if (entry.type === "compaction") insert.run(String(entry.summary ?? ""), "Compaction summary", null, row.row);
+					const message = entryMessage(entry, edits);
+					if (!message) continue;
+					const found = searchDocs(message, nextItem);
+					nextItem = found.nextItem;
+					for (const doc of found.docs) insert.run(doc.text, doc.kind, doc.item, row.row);
+				}
+			}
+			index.exec("COMMIT");
+			const match = terms.map((term) => `"${term}"`).join(" OR ");
+			const total = Number(index.prepare("SELECT COUNT(DISTINCT row) AS n FROM docs WHERE docs MATCH ?").get(match)!.n);
+			if (total === 0) return "No row matches. Try other words, for example synonyms. Parts of words do not match.";
+			const hits = new Map<number, string[]>();
+			for (const hit of index.prepare(`SELECT row, kind, item, snippet(docs, 0, '', '', '...', ${snippetTokens}) AS part FROM docs WHERE docs MATCH ? ORDER BY rank`).iterate(match)) {
+				const row = Number(hit.row);
+				const lines = hits.get(row) ?? [];
+				if (lines.length === 0) {
+					if (hits.size === searchRows) continue;
+					hits.set(row, lines);
+				}
+				if (lines.length < searchHits) lines.push(`  ${hit.item === null ? "" : `item ${hit.item}, `}${hit.kind}: ${oneLine(String(hit.part)).slice(0, snippetChars)}`);
+				if (hits.size === searchRows && [...hits.values()].every((found) => found.length === searchHits)) break;
+			}
+			const byRow = new Map(rows.map((row) => [Number(row.row), row]));
+			return [
+				`${total} rows have at least one of the words${total > hits.size ? `, best ${hits.size} shown` : ""}, best first. Use ${openToolName} with row, and with item when a line has one, for the full text.`,
+				...[...hits].map(([row, lines]) => {
+					const { timestamp, request } = byRow.get(row)!;
+					return [`#${row} (${timeOf(timestamp)}) Request: ${oneLine(String(request ?? "")).slice(0, searchRequestChars)}`, ...lines].join("\n");
+				}),
+			].join("\n\n");
+		} finally {
+			index.close();
+		}
 	}
 
 	// Long items are cut. item shows one of them in full. The numbers follow the order in the row.
