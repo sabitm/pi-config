@@ -8,6 +8,7 @@ import { uuidv7 } from "@earendil-works/pi-ai";
 import { DynamicBorder, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, Key, matchesKey, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
 import { deleteSession, History, listSessions, resolveSession, type SessionOverview, sessionDetails, sessionItem, sessionOverviews } from "./src/db.ts";
+import { completeModel, findModel, parseBackfillArgs } from "./src/backfill.ts";
 import { addNote, type Entry, isUserStart, rowSummaryPrompt, rowSummarySaved, rowSummarySystemPrompt } from "./src/render.ts";
 import { openTool, pageTool, rowSummaryTool, searchTool, sessionsTool } from "./src/tools.ts";
 
@@ -15,14 +16,7 @@ const databaseDir = join(getAgentDir(), "opthist");
 const backfillToolResultChars = 2000;
 const backfillMaxChars = 200000;
 const backfillMaxTokens = 4000;
-
-function parseLimit(args: string): number | undefined {
-	const tokens = args.trim().split(/\s+/).filter(Boolean);
-	if (tokens.length === 0) return undefined;
-	const n = Number(tokens[1]);
-	if (tokens.length !== 2 || tokens[0] !== "--limit" || !Number.isInteger(n) || n < 1) throw new Error("usage: /opthist-backfill [--limit N]");
-	return n;
-}
+const previousMaxChars = 8000;
 
 const textResult = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
 
@@ -74,6 +68,8 @@ function chooseSession(ctx: ExtensionContext, sessions: SessionOverview[], selec
 export default function opthist(pi: ExtensionAPI) {
 	let history: History | undefined;
 	let sessionId: string | undefined;
+	// Command completion gets no context, so it uses the registry of the last session start.
+	let modelRegistry: ExtensionContext["modelRegistry"] | undefined;
 
 	// A session without a file (--no-session) gets an in-memory database.
 	const open = (ctx: ExtensionContext): History => {
@@ -105,7 +101,10 @@ export default function opthist(pi: ExtensionAPI) {
 		}
 	};
 
-	pi.on("session_start", (_event, ctx) => syncQuietly(ctx));
+	pi.on("session_start", (_event, ctx) => {
+		modelRegistry = ctx.modelRegistry;
+		syncQuietly(ctx);
+	});
 	pi.on("turn_end", (_event, ctx) => syncQuietly(ctx));
 	pi.on("agent_end", (_event, ctx) => syncQuietly(ctx));
 	pi.on("session_shutdown", () => {
@@ -210,12 +209,13 @@ export default function opthist(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("opthist-backfill", {
-		description: "Write the missing row summaries of this session with the current model, newest first: /opthist-backfill [--limit N]",
+		description: "Write the missing row summaries of this session, newest first, with the current model or another one: /opthist-backfill [--limit N] [--model provider/id]",
+		getArgumentCompletions: (prefix) => completeModel(prefix, modelRegistry?.getAvailable() ?? []),
 		handler: async (args, ctx) => {
 			try {
-				const limit = parseLimit(args);
+				const { limit, model: spec } = parseBackfillArgs(args);
 				if (!ctx.isIdle()) throw new Error("The agent is working. Run the command when it is idle.");
-				const model = ctx.model;
+				const model = spec === undefined ? ctx.model : findModel(ctx.modelRegistry, spec);
 				if (!model) throw new Error("no active model");
 				const target = sync(ctx);
 				const rows = target.rowsWithoutSummary().slice(0, limit);
@@ -243,7 +243,7 @@ export default function opthist(pi: ExtensionAPI) {
 						}
 						ctx.ui.setStatus("opthist", `opthist backfill: ${k + 1} of ${rows.length}`);
 						try {
-							const user = rowSummaryPrompt(target.rowText(row, backfillToolResultChars, maxChars));
+							const user = rowSummaryPrompt(target.rowText(row, backfillToolResultChars, maxChars), target.previousRow(row, previousMaxChars));
 							const response = await ctx.modelRegistry.complete(
 								model,
 								{ systemPrompt: rowSummarySystemPrompt, messages: [{ role: "user", content: [{ type: "text", text: user }], timestamp: Date.now() }] },

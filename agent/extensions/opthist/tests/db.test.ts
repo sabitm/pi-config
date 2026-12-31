@@ -491,3 +491,23 @@ describe("search", () => {
 		expect(found.match(/^  /gm)!.length).toBe(30);
 	});
 });
+
+describe("previousRow", () => {
+	test("returns the request and the last assistant text of the row before", () => {
+		const h = new History(":memory:");
+		h.sync(
+			[
+				message("u1", null, "user", "add a button"),
+				message("a1", "u1", "assistant", text("first text")),
+				message("a2", "a1", "assistant", [...text("The plan."), { type: "toolCall", name: "run", arguments: {} }]),
+				message("a3", "a2", "assistant", [{ type: "toolCall", name: "run", arguments: {} }]),
+				message("t1", "a3", "toolResult", text("output"), { toolName: "run" }),
+				message("u2", "t1", "user", "approved"),
+			],
+			"u2",
+		);
+		expect(h.previousRow(1, 100)).toBeUndefined();
+		expect(h.previousRow(2, 100)).toBe("[User]: add a button\n\n[Assistant]: The plan.");
+		expect(h.previousRow(2, 10)).toBe("[User\n[...]\nutton\n\n[Assi\n[...]\nplan.");
+	});
+});

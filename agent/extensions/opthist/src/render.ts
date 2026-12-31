@@ -14,7 +14,7 @@ export const rowSummarySaved = (row: number | undefined) =>
 	`Saved the summary of row #${row}. Now write your message to the user. If you already wrote it, do not repeat it.`;
 const historyTools = new Set([pageToolName, openToolName, searchToolName]);
 
-type Part = { type: string; text?: string; name?: string; arguments?: unknown };
+export type Part = { type: string; text?: string; name?: string; arguments?: unknown };
 export type Message = {
 	role: string;
 	content?: string | Part[];
@@ -230,7 +230,10 @@ export function addNote<T extends { role: string }>(messages: T[], path: string,
 export const rowSummarySystemPrompt =
 	"You are an AI coding agent. The messages below are one user request and the work you did for it. Output only the summary text, with no preamble.";
 
-export function rowSummaryPrompt(row: string): string {
+export function rowSummaryPrompt(row: string, previous?: string): string {
+	const context = previous
+		? ["<previous_row>", previous, "</previous_row>", "", "The previous row is context only: use it to understand what the user answers or approves. Summarize only the row below.", ""]
+		: [];
 	// Only the content rules: the call instruction makes a model without tools write the call as text.
-	return ["<row>", row, "</row>", "", rowSummaryContent].join("\n");
+	return [...context, "<row>", row, "</row>", "", rowSummaryContent].join("\n");
 }

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { clipMiddle, contextEdits, cutItem, type Entry, entryMessage, entryText, oneLine, openToolName, pageToolName, paginate, searchDocs, serializeMessage, type ShowItem, userPrefix } from "./render.ts";
+import { clipMiddle, contextEdits, cutItem, type Entry, entryMessage, entryText, type Message, oneLine, openToolName, pageToolName, paginate, type Part, searchDocs, serializeMessage, type ShowItem, userPrefix } from "./render.ts";
 
 export const pageRows = 20;
 export const partChars = 20000;
@@ -342,18 +342,36 @@ export class History {
 		].join("\n\n");
 	}
 
-	private rowMessages(row: number, toolResultMax?: number, showItem?: ShowItem): string {
+	private messagesOf(row: number): Message[] {
 		const found = this.db.prepare("SELECT first_seq, last_seq FROM rows WHERE row = ?").get(row);
 		if (!found) throw new Error(`Row #${row} does not exist. Rows: #1 to #${this.rowCount()}. Use ${pageToolName} to see them.`);
 		const parse = (rows: Record<string, unknown>[]) => rows.map((r) => JSON.parse(String(r.json)) as Entry);
 		const edits = contextEdits(parse(this.db.prepare("SELECT json FROM branch WHERE type = 'context_edit'").all()));
-		const entries = parse(this.db.prepare("SELECT json FROM branch WHERE seq BETWEEN ? AND ?").all(found.first_seq, found.last_seq));
-		return entries
+		return parse(this.db.prepare("SELECT json FROM branch WHERE seq BETWEEN ? AND ?").all(found.first_seq, found.last_seq))
 			.map((entry) => entryMessage(entry, edits))
-			.map((message) => (message ? serializeMessage(message, toolResultMax, showItem) : ""))
+			.filter((message) => message !== undefined);
+	}
+
+	private rowMessages(row: number, toolResultMax?: number, showItem?: ShowItem): string {
+		return this.messagesOf(row)
+			.map((message) => serializeMessage(message, toolResultMax, showItem))
 			.filter(Boolean)
 			.join("\n\n");
 	}
+
+	// For a backfill summary: the request of the row before, and the last assistant text in it, which is often the plan
+	// or question that this row answers. Each is cut in the middle to maxChars.
+	previousRow(row: number, maxChars: number): string | undefined {
+		if (row <= 1) return undefined;
+		const messages = this.messagesOf(row - 1);
+		const user = messages.find((message) => message.role === "user");
+		const answer = messages
+			.filter((message) => message.role === "assistant" && Array.isArray(message.content))
+			.map((message) => serializeMessage({ ...message, content: (message.content as Part[]).filter((part) => part.type === "text") }))
+			.findLast(Boolean);
+		return [user ? serializeMessage(user) : "", answer ?? ""].filter(Boolean).map((text) => clipMiddle(text, maxChars)).join("\n\n");
+	}
+
 
 	// The best rows for a query, by keyword rank (FTS5 bm25). Any word can match, so a row does not need all of them.
 	// The index is built in memory for each call: a read-only database cannot store one.
