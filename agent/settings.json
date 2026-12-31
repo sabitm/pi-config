@@ -2,6 +2,7 @@
   "lastChangelogVersion": "1.12.0",
   "theme": "dark",
   "tuiMode": "regular",
+  "defaultTools": ["+codemode"],
   "packages": [
     "npm:@avifen/computer-use-linux@0.7.77"
   ]
