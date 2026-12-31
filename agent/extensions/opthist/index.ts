@@ -7,18 +7,43 @@ import { join } from "node:path";
 import { uuidv7 } from "@earendil-works/pi-ai";
 import { DynamicBorder, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, Key, matchesKey, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
+import { describeConfig, parseSummaryArgs, readConfig, type SummaryConfig, summaryModes, writeConfig } from "./src/config.ts";
 import { deleteSession, History, listSessions, resolveSession, type SessionOverview, sessionDetails, sessionItem, sessionOverviews } from "./src/db.ts";
 import { completeModel, findModel, parseBackfillArgs } from "./src/backfill.ts";
 import { addNote, type Entry, isUserStart, rowSummaryPrompt, rowSummarySaved, rowSummarySystemPrompt } from "./src/render.ts";
 import { openTool, pageTool, rowSummaryTool, searchTool, sessionsTool } from "./src/tools.ts";
 
 const databaseDir = join(getAgentDir(), "opthist");
+const configPath = join(databaseDir, "config.json");
 const backfillToolResultChars = 2000;
 const backfillMaxChars = 200000;
 const backfillMaxTokens = 4000;
 const previousMaxChars = 8000;
 
 const textResult = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
+
+type Registry = ExtensionContext["modelRegistry"];
+
+async function askSummary(registry: Registry, model: NonNullable<ExtensionContext["model"]>, target: History, row: number): Promise<string> {
+	// Half of the context window, at 4 characters for each token.
+	const maxChars = Math.min(backfillMaxChars, (model.contextWindow || backfillMaxChars) * 2);
+	const user = rowSummaryPrompt(target.rowText(row, backfillToolResultChars, maxChars), target.previousRow(row, previousMaxChars));
+	const response = await registry.complete(
+		model,
+		{ systemPrompt: rowSummarySystemPrompt, messages: [{ role: "user", content: [{ type: "text", text: user }], timestamp: Date.now() }] },
+		{ maxTokens: backfillMaxTokens, cacheRetention: "none", sessionId: uuidv7() },
+	);
+	if (response.stopReason === "error" || response.stopReason === "aborted") {
+		throw new Error(response.errorMessage || `model stopped with ${response.stopReason}`);
+	}
+	const summary = response.content
+		.filter((part): part is { type: "text"; text: string } => part.type === "text")
+		.map((part) => part.text)
+		.join("\n")
+		.trim();
+	if (!summary) throw new Error("empty summary");
+	return summary;
+}
 
 type SessionChoice = { action: "delete" | "details"; index: number } | null;
 
@@ -70,6 +95,9 @@ export default function opthist(pi: ExtensionAPI) {
 	let sessionId: string | undefined;
 	// Command completion gets no context, so it uses the registry of the last session start.
 	let modelRegistry: ExtensionContext["modelRegistry"] | undefined;
+	let config: SummaryConfig = { mode: "main" };
+	// Auto summaries run one after the other, so two calls never write the same row at once.
+	let autoQueue: Promise<void> = Promise.resolve();
 
 	// A session without a file (--no-session) gets an in-memory database.
 	const open = (ctx: ExtensionContext): History => {
@@ -103,10 +131,45 @@ export default function opthist(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		modelRegistry = ctx.modelRegistry;
+		const { warning, ...saved } = readConfig(configPath);
+		config = saved;
+		if (warning && ctx.hasUI) ctx.ui.notify(`opthist: ${warning}`, "warning");
+		if (config.mode !== "main") showRowSummaryTool(false);
 		syncQuietly(ctx);
 	});
 	pi.on("turn_end", (_event, ctx) => syncQuietly(ctx));
 	pi.on("agent_end", (_event, ctx) => syncQuietly(ctx));
+	const showRowSummaryTool = (shown: boolean) => {
+		const others = pi.getActiveTools().filter((name) => name !== rowSummaryTool.name);
+		pi.setActiveTools(shown ? [...others, rowSummaryTool.name] : others);
+	};
+
+	const writeAutoSummaries = async (ctx: ExtensionContext, target: History, registry: Registry, active: ExtensionContext["model"]) => {
+		try {
+			if (history !== target) return;
+			const model = config.model === undefined ? active : findModel(registry, config.model);
+			if (!model) throw new Error("no active model");
+			for (const { row, userEntryId } of target.autoRows()) {
+				const summary = await askSummary(registry, model, target, row);
+				// session_shutdown or a session switch closes the database.
+				if (history !== target) return;
+				target.setAutoSummary(userEntryId, summary);
+			}
+		} catch (error) {
+			if (history === target && ctx.hasUI) ctx.ui.notify(`opthist: no summary: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		}
+	};
+
+	pi.on("agent_settled", async (_event, ctx) => {
+		// Without a session file the database ends with the process.
+		if (config.mode !== "auto" || !ctx.sessionManager.getSessionFile()) return;
+		syncQuietly(ctx);
+		const target = open(ctx);
+		const { modelRegistry: registry, model } = ctx;
+		autoQueue = autoQueue.then(() => writeAutoSummaries(ctx, target, registry, model));
+		// Without a UI, Pi exits after this handler. With one, the user does not wait.
+		if (!ctx.hasUI) await autoQueue;
+	});
 	pi.on("session_shutdown", () => {
 		history?.close();
 		history = undefined;
@@ -208,6 +271,27 @@ export default function opthist(pi: ExtensionAPI) {
 		},
 	});
 
+	pi.registerCommand("opthist-summary", {
+		description: "Show or set who writes row summaries: /opthist-summary [main | auto [--model provider/id] | off]",
+		getArgumentCompletions: (prefix) =>
+			completeModel(prefix, modelRegistry?.getAvailable() ?? []) ?? summaryModes.filter((mode) => mode.startsWith(prefix)).map((mode) => ({ value: mode, label: mode })),
+		handler: async (args, ctx) => {
+			try {
+				const chosen = parseSummaryArgs(args);
+				if (chosen) {
+					if (chosen.model) findModel(ctx.modelRegistry, chosen.model);
+					writeConfig(configPath, chosen);
+					config = chosen;
+					showRowSummaryTool(chosen.mode === "main");
+				}
+				const text = describeConfig(config, "the active model");
+				ctx.ui.notify(`opthist-summary: ${text}${chosen ? " Other running sessions use it after a restart." : ""}`, "info");
+			} catch (error) {
+				ctx.ui.notify(`opthist-summary: ${error instanceof Error ? error.message : String(error)}`, "error");
+			}
+		},
+	});
+
 	pi.registerCommand("opthist-backfill", {
 		description: "Write the missing row summaries of this session, newest first, with the current model or another one: /opthist-backfill [--limit N] [--model provider/id]",
 		getArgumentCompletions: (prefix) => completeModel(prefix, modelRegistry?.getAvailable() ?? []),
@@ -229,8 +313,6 @@ export default function opthist(pi: ExtensionAPI) {
 					`${rows.length} rows have no summary. Write them with ${name}? This makes ${rows.length} model calls.`,
 				);
 				if (!confirmed) return;
-				// Half of the context window, at 4 characters for each token.
-				const maxChars = Math.min(backfillMaxChars, (model.contextWindow || backfillMaxChars) * 2);
 				const failed: string[] = [];
 				let written = 0;
 				let stopped = false;
@@ -243,21 +325,7 @@ export default function opthist(pi: ExtensionAPI) {
 						}
 						ctx.ui.setStatus("opthist", `opthist backfill: ${k + 1} of ${rows.length}`);
 						try {
-							const user = rowSummaryPrompt(target.rowText(row, backfillToolResultChars, maxChars), target.previousRow(row, previousMaxChars));
-							const response = await ctx.modelRegistry.complete(
-								model,
-								{ systemPrompt: rowSummarySystemPrompt, messages: [{ role: "user", content: [{ type: "text", text: user }], timestamp: Date.now() }] },
-								{ maxTokens: backfillMaxTokens, cacheRetention: "none", sessionId: uuidv7() },
-							);
-							if (response.stopReason === "error" || response.stopReason === "aborted") {
-								throw new Error(response.errorMessage || `model stopped with ${response.stopReason}`);
-							}
-							const summary = response.content
-								.filter((part): part is { type: "text"; text: string } => part.type === "text")
-								.map((part) => part.text)
-								.join("\n")
-								.trim();
-							if (!summary) throw new Error("empty summary");
+							const summary = await askSummary(ctx.modelRegistry, model, target, row);
 							if (history !== target) {
 								stopped = true;
 								break;

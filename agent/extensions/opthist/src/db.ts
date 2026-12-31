@@ -278,6 +278,27 @@ export class History {
 			.run(userEntryId, summary, new Date().toISOString(), source);
 	}
 
+	// Rows that auto mode writes after a turn: the newest one, unless another writer did it, and the one before it if it
+	// has no summary (its call failed, or the session ended first). A row can have several turns, so its own summary of
+	// the newest row is written again.
+	autoRows(): { row: number; userEntryId: string }[] {
+		return this.db
+			.prepare("SELECT r.row, r.user_entry_id, s.source FROM rows r LEFT JOIN row_summaries s ON s.user_entry_id = r.user_entry_id ORDER BY r.row DESC LIMIT 2")
+			.all()
+			.filter((r, i) => r.source === null || (i === 0 && r.source === "auto"))
+			.map((r) => ({ row: Number(r.row), userEntryId: String(r.user_entry_id) }));
+	}
+
+	// Replaces only a summary that auto mode wrote.
+	setAutoSummary(userEntryId: string, summary: string): boolean {
+		const result = this.db
+			.prepare(
+				"INSERT INTO row_summaries (user_entry_id, summary, updated_at, source) VALUES (?, ?, ?, 'auto') ON CONFLICT(user_entry_id) DO UPDATE SET summary = excluded.summary, updated_at = excluded.updated_at WHERE source = 'auto'",
+			)
+			.run(userEntryId, summary, new Date().toISOString());
+		return Number(result.changes) > 0;
+	}
+
 	// Newest first. The newest row is left out: the main model writes its summary when it answers.
 	rowsWithoutSummary(): { row: number; userEntryId: string }[] {
 		return this.db

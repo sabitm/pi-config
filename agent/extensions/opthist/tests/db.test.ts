@@ -511,3 +511,19 @@ describe("previousRow", () => {
 		expect(h.previousRow(2, 10)).toBe("[User\n[...]\nutton\n\n[Assi\n[...]\nplan.");
 	});
 });
+
+describe("auto summaries", () => {
+	test("cover the newest row and a missing row before it, and replace only their own", () => {
+		const h = new History(":memory:");
+		h.sync([message("u1", null, "user", "a"), message("u2", "u1", "user", "b"), message("u3", "u2", "user", "c")], "u3");
+		expect(h.autoRows().map((r) => r.row)).toEqual([3, 2]);
+		expect(h.setAutoSummary("u3", "one")).toBe(true);
+		expect(h.setAutoSummary("u2", "two")).toBe(true);
+		expect(h.autoRows().map((r) => r.row)).toEqual([3]);
+		expect(h.setAutoSummary("u3", "again")).toBe(true);
+		h.setSummary("u3", "from main", "model");
+		expect(h.setAutoSummary("u3", "late")).toBe(false);
+		expect(h.autoRows()).toEqual([]);
+		expect(h.page()).toContain("Summary: from main");
+	});
+});
