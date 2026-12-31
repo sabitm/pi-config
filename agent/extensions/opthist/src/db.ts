@@ -101,7 +101,16 @@ export function resolveSession(value: string | undefined, current: { id: string;
 	return resolve(path) === resolve(current.path) ? undefined : path;
 }
 
-const changedAt = (path: string): number => Math.max(...[path, `${path}-wal`].filter(existsSync).map((file) => statSync(file).mtimeMs));
+// A reader can leave an empty -wal file, which is not a change.
+export const changedAt = (path: string): number =>
+	Math.max(
+		statSync(path).mtimeMs,
+		...[`${path}-wal`]
+			.filter(existsSync)
+			.map((file) => statSync(file))
+			.filter((file) => file.size > 0)
+			.map((file) => file.mtimeMs),
+	);
 
 export interface SessionInfo {
 	id: string;
@@ -268,6 +277,11 @@ export class History {
 			throw error;
 		}
 		for (const id of added) this.known.add(id);
+	}
+
+	metaValue(key: string): string | undefined {
+		const found = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(key);
+		return found ? String(found.value) : undefined;
 	}
 
 	setSummary(userEntryId: string, summary: string, source: SummarySource = "model") {

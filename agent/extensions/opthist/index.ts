@@ -9,6 +9,7 @@ import { DynamicBorder, getAgentDir, type ExtensionAPI, type ExtensionContext } 
 import { Container, Key, matchesKey, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
 import { describeConfig, parseSummaryArgs, readConfig, type SummaryConfig, summaryModes, writeConfig } from "./src/config.ts";
 import { deleteSession, History, listSessions, resolveSession, type SessionOverview, sessionDetails, sessionItem, sessionOverviews } from "./src/db.ts";
+import { cleanupChoice, deleteOrphans, findOrphans, sessionFileFinder } from "./src/cleanup.ts";
 import { completeModel, findModel, parseBackfillArgs } from "./src/backfill.ts";
 import { addNote, type Entry, isUserStart, rowSummaryPrompt, rowSummarySaved, rowSummarySystemPrompt } from "./src/render.ts";
 import { openTool, pageTool, rowSummaryTool, searchTool, sessionsTool } from "./src/tools.ts";
@@ -90,6 +91,30 @@ function chooseSession(ctx: ExtensionContext, sessions: SessionOverview[], selec
 	});
 }
 
+// The /opthist-cleanup question. Any other key than s, a, n, and Esc does nothing.
+function chooseCleanup(ctx: ExtensionContext, title: string, lines: string[], hasSmall: boolean): Promise<"small" | "all" | null> {
+	return ctx.ui.custom<"small" | "all" | null>((_tui, theme, _keybindings, done) => {
+		const border = () => new DynamicBorder((text) => theme.fg("warning", text));
+		return {
+			render: (width: number) => {
+				const container = new Container();
+				container.addChild(border());
+				container.addChild(new Text(theme.bold(title)));
+				for (const line of lines) container.addChild(new Text(line.slice(0, Math.max(0, width - 4))));
+				container.addChild(new Text(theme.fg("dim", `${hasSmall ? "s delete the small ones, " : ""}a delete all, n cancel`)));
+				container.addChild(border());
+				return container.render(width);
+			},
+			invalidate: () => {},
+			handleInput(data: string) {
+				if (matchesKey(data, "s") && hasSmall) done("small");
+				else if (matchesKey(data, "a")) done("all");
+				else if (matchesKey(data, "n") || matchesKey(data, Key.escape)) done(null);
+			},
+		};
+	});
+}
+
 export default function opthist(pi: ExtensionAPI) {
 	let history: History | undefined;
 	let sessionId: string | undefined;
@@ -117,7 +142,8 @@ export default function opthist(pi: ExtensionAPI) {
 	const sync = (ctx: ExtensionContext): History => {
 		const manager = ctx.sessionManager;
 		const target = open(ctx);
-		target.sync(manager.getEntries() as unknown as Entry[], manager.getLeafId(), { session_id: manager.getSessionId(), cwd: manager.getCwd() });
+		const file = manager.getSessionFile();
+		target.sync(manager.getEntries() as unknown as Entry[], manager.getLeafId(), { session_id: manager.getSessionId(), cwd: manager.getCwd(), ...(file ? { session_file: file } : {}) });
 		return target;
 	};
 
@@ -267,6 +293,26 @@ export default function opthist(pi: ExtensionAPI) {
 				}
 			} catch (error) {
 				ctx.ui.notify(`opthist-sessions: ${error instanceof Error ? error.message : String(error)}`, "error");
+			}
+		},
+	});
+
+	pi.registerCommand("opthist-cleanup", {
+		description: "Delete the opthist databases whose Pi session no longer exists, also those of subagents. Asks first.",
+		handler: async (_args, ctx) => {
+			if (!ctx.hasUI) return;
+			try {
+				const { path } = sync(ctx);
+				const find = () => findOrphans(databaseDir, path, sessionFileFinder(join(getAgentDir(), "sessions")));
+				const choice = cleanupChoice(find());
+				if (!choice) {
+					ctx.ui.notify("opthist-cleanup: nothing to delete.", "info");
+					return;
+				}
+				const answer = await chooseCleanup(ctx, choice.title, choice.lines, choice.small.length > 0);
+				if (answer) ctx.ui.notify(`opthist-cleanup: ${deleteOrphans(choice[answer], find)}`, "info");
+			} catch (error) {
+				ctx.ui.notify(`opthist-cleanup: ${error instanceof Error ? error.message : String(error)}`, "error");
 			}
 		},
 	});
