@@ -1,0 +1,11 @@
+{
+  "autoResume": false,
+  "defaultSubagentContext": "fresh",
+  "timeoutMs": 1200000,
+  "globalConcurrencyLimit": 4,
+  "maxActiveAsyncRunsPerSession": 4,
+  "maxSubagentDepth": 1,
+  "scheduledRuns": { "enabled": false },
+  "missions": { "enabled": false },
+  "disabledFeatures": ["session-sharing"]
+}

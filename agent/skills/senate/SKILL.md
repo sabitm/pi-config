@@ -41,7 +41,7 @@ Chair only. Senators return independent analysis without dispatching or adjudica
 
 1. Classify the task and define success criteria.
 2. Chair researches and drafts an initial position.
-3. Send both senators the identical neutral brief in parallel with `agentScope: "user"`.
+3. Send both senators the identical neutral brief in one `subagent` call with `tasks`, `async: true`, and `options: { agentScope: "user" }`. Collect both results before judging. If there is no other work to do, use `subagent_wait` for that run.
 4. Compare all positions topic by topic: consensus, Chair, Sub-1, Sub-2, hybrid, or unresolved.
 5. Produce one cohesive result suited to the requested task.
 6. If implementation is needed, propose it as the next action without executing it.

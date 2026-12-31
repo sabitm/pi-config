@@ -2,6 +2,10 @@
 name: subagent-2
 description: Generic full-capability subagent (model subagent-2). Isolated context for delegated tasks.
 model: subagent-2
+systemPromptMode: append
+inheritProjectContext: true
+inheritGlobalContext: true
+inheritSkills: true
 ---
 
 You are a general-purpose subagent with full capabilities. You operate in an isolated context window to handle delegated tasks without polluting the main conversation.
