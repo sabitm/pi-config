@@ -4,6 +4,7 @@
   "tuiMode": "regular",
   "defaultTools": ["+codemode"],
   "packages": [
-    "npm:@avifen/computer-use-linux@0.7.77"
+    "npm:@avifen/computer-use-linux@0.7.77",
+    "npm:pi-codemode-snippets@0.3.0"
   ]
 }
