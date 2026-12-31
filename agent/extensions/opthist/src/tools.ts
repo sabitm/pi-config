@@ -1,6 +1,6 @@
 // Tool definitions shared by the extension and the eval.
 import { Type } from "typebox";
-import { openToolName, pageToolName, rowSummaryGuideline, rowSummaryToolName, sessionsToolName, summaryMaxChars } from "./render.ts";
+import { itemMaxChars, openToolName, pageToolName, rowSummaryGuideline, rowSummaryToolName, sessionsToolName, summaryMaxChars } from "./render.ts";
 
 const sessionParameter = Type.Optional(
 	Type.String({ description: "Session ID, a unique start of one, or a path to an opthist .sqlite file. Leave empty for this session." }),
@@ -47,11 +47,12 @@ export const sessionsTool = {
 export const openTool = {
 	name: openToolName,
 	label: "History open",
-	description: "Show the raw messages of one row from the history database, in parts of 20,000 characters.",
+	description: `Show the raw messages of one row from the history database, in parts of 20,000 characters. Tool call arguments and tool results over ${itemMaxChars.toLocaleString("en-US")} characters are cut in the middle. Use item to see one of them in full.`,
 	promptSnippet: "Read the raw messages of one row from the history database",
 	promptGuidelines: [`Use ${openToolName} with a row number from ${pageToolName} when the row summary is not enough.`, sessionGuideline],
 	parameters: Type.Object({
 		row: Type.Integer({ minimum: 1, description: "Row number, for example 12 for #12." }),
+		item: Type.Optional(Type.Integer({ minimum: 1, description: "Item number from a cut text. Shows only that tool call or tool result, in full." })),
 		part: Type.Optional(Type.Integer({ minimum: 1, description: "Part number. Default 1." })),
 		session: sessionParameter,
 	}),

@@ -156,7 +156,7 @@ export default function opthist(pi: ExtensionAPI) {
 	pi.registerTool({
 		...openTool,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			return textResult(readHistory(ctx, params.session, (target) => target.open(params.row, params.part ?? 1)));
+			return textResult(readHistory(ctx, params.session, (target) => target.open(params.row, params.part ?? 1, params.item)));
 		},
 	});
 

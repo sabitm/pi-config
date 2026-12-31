@@ -75,8 +75,22 @@ export function clipMiddle(text: string, max: number): string {
 	return `${text.slice(0, max / 2)}\n[...]\n${text.slice(-max / 2)}`;
 }
 
+export const itemMaxChars = 1000;
+
+// An item is the arguments of one tool call, or one tool result. The callback returns the text to show for it.
+export type ShowItem = (label: string, text: string) => string;
+
+// The end stays because errors and totals are often there.
+export function cutItem(text: string, item: number): string {
+	if (text.length <= itemMaxChars) return text;
+	const half = itemMaxChars / 2;
+	const cut = (text.length - itemMaxChars).toLocaleString("en-US");
+	return `${text.slice(0, half)}\n[... ${cut} characters cut. Use item ${item} to see all ...]\n${text.slice(-half)}`;
+}
+
 // toolResultMax undefined keeps tool results in full. Thinking blocks and history tool output are always left out.
-export function serializeMessage(message: Message, toolResultMax?: number): string {
+export function serializeMessage(message: Message, toolResultMax?: number, showItem: ShowItem = (_label, text) => text): string {
+	const resultText = (label: string, text: string) => `${label}${showItem(label, clip(text, toolResultMax))}`;
 	switch (message.role) {
 		case "user":
 			return `${userPrefix}${partsText(message.content)}`;
@@ -87,7 +101,7 @@ export function serializeMessage(message: Message, toolResultMax?: number): stri
 			if (text) lines.push(`[Assistant]: ${text}`);
 			const calls = parts
 				.filter((part) => part.type === "toolCall")
-				.map((part) => `${part.name}(${JSON.stringify(part.arguments ?? {})})`);
+				.map((part) => `${part.name}(${showItem(`[Tool call ${part.name}]: `, JSON.stringify(part.arguments ?? {}))})`);
 			if (calls.length > 0) lines.push(`[Assistant tool calls]: ${calls.join("; ")}`);
 			return lines.join("\n");
 		}
@@ -95,9 +109,9 @@ export function serializeMessage(message: Message, toolResultMax?: number): stri
 			// History tool output is a copy of older rows, which stay in the database. Keeping it would make
 			// history_open show the same messages twice.
 			if (historyTools.has(message.toolName ?? "")) return `[Tool result ${message.toolName}]: [history output omitted]`;
-			return `[Tool result ${message.toolName ?? ""}]: ${clip(partsText(message.content), toolResultMax)}`;
+			return resultText(`[Tool result ${message.toolName ?? ""}]: `, partsText(message.content));
 		case "bashExecution":
-			return `[User bash]: ${message.command ?? ""}\n${clip(message.output ?? "", toolResultMax)}`;
+			return resultText(`[User bash]: ${message.command ?? ""}\n`, message.output ?? "");
 		case "custom":
 			return `[Message ${message.customType ?? ""}]: ${partsText(message.content)}`;
 		case "branchSummary":

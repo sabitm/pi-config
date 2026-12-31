@@ -125,6 +125,36 @@ describe("open", () => {
 		expect(h.open(1)).toContain("part 1 of 3. Call history_open with part 2 for more.");
 		expect(() => h.open(1, 4)).toThrow("#1 has 3 parts.");
 	});
+
+	test("cuts long tool calls and results, and shows one of them in full with item", () => {
+		const h = new History(":memory:");
+		const call = (value: string) => ({ type: "toolCall", name: "tool", arguments: { value } });
+		const result = `start${"r".repeat(24990)}total`;
+		h.sync(
+			[
+				message("u1", null, "user", "q".repeat(3000)),
+				message("a1", "u1", "assistant", [...text("w".repeat(3000)), call("short"), call("v".repeat(2000))]),
+				message("t1", "a1", "toolResult", text("k".repeat(1000)), { toolName: "tool" }),
+				message("t2", "t1", "toolResult", text(result), { toolName: "tool" }),
+				{ type: "message", id: "b1", parentId: "t2", message: { role: "bashExecution", command: "ls", output: "o".repeat(1001) } },
+			],
+			"b1",
+		);
+		const shown = h.open(1);
+		expect(shown).toContain("q".repeat(3000));
+		expect(shown).toContain("w".repeat(3000));
+		expect(shown).toContain('tool({"value":"short"}); tool({"value":"vvv');
+		expect(shown).toContain("[... 1,012 characters cut. Use item 2 to see all ...]");
+		expect(shown).toContain(`[Tool result tool]: ${"k".repeat(1000)}\n\n`);
+		expect(shown).toContain(`${"r".repeat(495)}\n[... 24,000 characters cut. Use item 4 to see all ...]\n${"r".repeat(495)}total`);
+		expect(h.open(1, 1, 2)).toBe(`#1 item 2 of 5, part 1 of 1.\n\n[Tool call tool]: {"value":"${"v".repeat(2000)}"}`);
+		expect(h.open(1, 1, 4)).toContain("#1 item 4 of 5, part 1 of 2. Call history_open with item 4 and part 2 for more.\n\n[Tool result tool]: start");
+		expect(h.open(1, 2, 4)).toContain("rtotal");
+		expect(() => h.open(1, 3, 4)).toThrow("#1 item 4 has 2 parts.");
+		expect(() => h.open(1, 1, 9)).toThrow("#1 has 5 items.");
+		expect(shown).toContain(`[User bash]: ls\n${"o".repeat(500)}\n[... 1 characters cut. Use item 5 to see all ...]`);
+		expect(h.open(1, 1, 5)).toBe(`#1 item 5 of 5, part 1 of 1.\n\n[User bash]: ls\n${"o".repeat(1001)}`);
+	});
 });
 
 describe("query", () => {

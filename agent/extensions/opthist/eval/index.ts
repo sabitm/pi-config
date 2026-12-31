@@ -217,7 +217,7 @@ async function runEval(options: Options, ctx: ExtensionContext, signal: AbortSig
 
 	const runTool = (history: History, name: string, args: Record<string, unknown>): string => {
 		if (name === pageTool.name) return history.page(typeof args.page === "number" ? args.page : undefined);
-		if (name === openTool.name) return history.open(Number(args.row), typeof args.part === "number" ? args.part : 1);
+		if (name === openTool.name) return history.open(Number(args.row), typeof args.part === "number" ? args.part : 1, typeof args.item === "number" ? args.item : undefined);
 		if (name === sqlTool.name) return history.query(String(args.query ?? ""));
 		throw new Error(`unknown tool ${name}`);
 	};

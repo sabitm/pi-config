@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { clipMiddle, contextEdits, type Entry, entryMessage, entryText, oneLine, openToolName, pageToolName, paginate, serializeMessage, userPrefix } from "./render.ts";
+import { clipMiddle, contextEdits, cutItem, type Entry, entryMessage, entryText, oneLine, openToolName, pageToolName, paginate, serializeMessage, type ShowItem, userPrefix } from "./render.ts";
 
 export const pageRows = 20;
 export const partChars = 20000;
@@ -337,7 +337,7 @@ export class History {
 		].join("\n\n");
 	}
 
-	private rowMessages(row: number, toolResultMax?: number): string {
+	private rowMessages(row: number, toolResultMax?: number, showItem?: ShowItem): string {
 		const found = this.db.prepare("SELECT first_seq, last_seq FROM rows WHERE row = ?").get(row);
 		if (!found) throw new Error(`Row #${row} does not exist. Rows: #1 to #${this.rowCount()}. Use ${pageToolName} to see them.`);
 		const parse = (rows: Record<string, unknown>[]) => rows.map((r) => JSON.parse(String(r.json)) as Entry);
@@ -345,16 +345,24 @@ export class History {
 		const entries = parse(this.db.prepare("SELECT json FROM branch WHERE seq BETWEEN ? AND ?").all(found.first_seq, found.last_seq));
 		return entries
 			.map((entry) => entryMessage(entry, edits))
-			.map((message) => (message ? serializeMessage(message, toolResultMax) : ""))
+			.map((message) => (message ? serializeMessage(message, toolResultMax, showItem) : ""))
 			.filter(Boolean)
 			.join("\n\n");
 	}
 
-	open(row: number, part = 1): string {
-		const parts = paginate(this.rowMessages(row), partChars);
-		if (!Number.isInteger(part) || part < 1 || part > parts.length) throw new Error(`#${row} has ${parts.length} parts.`);
-		const more = part < parts.length ? ` Call ${openToolName} with part ${part + 1} for more.` : "";
-		return `#${row} raw messages, part ${part} of ${parts.length}.${more}\n\n${parts[part - 1]}`;
+	// Long items are cut. item shows one of them in full. The numbers follow the order in the row.
+	open(row: number, part = 1, item?: number): string {
+		const items: string[] = [];
+		const text = this.rowMessages(row, undefined, (label, full) => {
+			items.push(`${label}${full}`);
+			return cutItem(full, items.length);
+		});
+		if (item !== undefined && (!Number.isInteger(item) || item < 1 || item > items.length)) throw new Error(`#${row} has ${items.length} items.`);
+		const name = item === undefined ? `#${row}` : `#${row} item ${item}`;
+		const parts = paginate(item === undefined ? text : items[item - 1], partChars);
+		if (!Number.isInteger(part) || part < 1 || part > parts.length) throw new Error(`${name} has ${parts.length} parts.`);
+		const more = part < parts.length ? ` Call ${openToolName} with ${item === undefined ? "" : `item ${item} and `}part ${part + 1} for more.` : "";
+		return `${name} ${item === undefined ? "raw messages" : `of ${items.length}`}, part ${part} of ${parts.length}.${more}\n\n${parts[part - 1]}`;
 	}
 
 	// Input for a backfill summary: tool results cut to toolResultMax, the whole row cut in the middle to maxChars.
