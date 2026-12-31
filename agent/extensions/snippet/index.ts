@@ -86,7 +86,7 @@ export default function (pi: ExtensionAPI) {
 		handler: insertSnippet,
 	});
 
-	pi.registerCommand("snippet", {
+	pi.registerCommand("prompt-snippet", {
 		description: "Insert, save, or remove prompt snippets",
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
@@ -102,7 +102,7 @@ export default function (pi: ExtensionAPI) {
 				await removeSnippet(ctx);
 				return;
 			}
-			ctx.ui.notify("Usage: /snippet [save|remove]", "warning");
+			ctx.ui.notify("Usage: /prompt-snippet [save|remove]", "warning");
 		},
 	});
 }
