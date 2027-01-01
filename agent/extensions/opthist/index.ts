@@ -105,7 +105,7 @@ function chooseCleanup(ctx: ExtensionContext, title: string, lines: string[], ha
 				const container = new Container();
 				container.addChild(border());
 				container.addChild(new Text(theme.bold(title)));
-				for (const line of lines) container.addChild(new Text(line.slice(0, Math.max(0, width - 4))));
+				for (const line of lines) container.addChild(new Text(line.slice(0, Math.max(0, width - 4)), 1, 0));
 				container.addChild(new Text(theme.fg("dim", `${hasSmall ? "s delete the small ones, " : ""}a delete all, n cancel`)));
 				container.addChild(border());
 				return container.render(width);
