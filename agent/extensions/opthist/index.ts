@@ -2,14 +2,14 @@
 // Pi's own compaction stays. The context event adds a note to the compaction summary that points to the database.
 // The main model saves one summary per row with row_summary, and reads history back with history_page,
 // history_search, and history_open. Rows are not merged.
-import { existsSync, mkdirSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, mkdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { uuidv7 } from "@earendil-works/pi-ai";
 import { DynamicBorder, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, Key, matchesKey, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
 import { describeConfig, parseSummaryArgs, readConfig, type SummaryConfig, summaryModes, writeConfig } from "./src/config.ts";
 import { deleteSession, History, listSessions, resolveSession, type SessionOverview, sessionDetails, sessionItem, sessionOverviews } from "./src/db.ts";
-import { cleanupChoice, deleteOrphans, findOrphans, sessionFileFinder } from "./src/cleanup.ts";
+import { cleanupChoice, deleteOrphans, findOrphans, sessionFileFinder, sessionIdOfFile } from "./src/cleanup.ts";
 import { completeModel, findModel, parseBackfillArgs } from "./src/backfill.ts";
 import { addNote, type Entry, isUserStart, rowSummaryPrompt, rowSummarySaved, rowSummarySystemPrompt } from "./src/render.ts";
 import { openTool, pageTool, rowSummaryTool, searchTool, sessionsTool } from "./src/tools.ts";
@@ -131,6 +131,9 @@ export default function opthist(pi: ExtensionAPI) {
 
 	// The database of the session that this one was forked from, until its summaries are copied.
 	let parentPath: string | undefined;
+	// What the last sync stored, to see whether the session changed since then.
+	let syncedState: string | undefined;
+	const stateOf = ({ sessionManager }: ExtensionContext) => `${sessionManager.getLeafId()} ${sessionManager.getEntries().length}`;
 
 	// In memory for a session without a file (--no-session), and until the first user message. Pi writes the session file
 	// late, and /opthist-cleanup in another process deletes databases that have no session file.
@@ -144,13 +147,13 @@ export default function opthist(pi: ExtensionAPI) {
 		history = undefined;
 		sessionId = manager.getSessionId();
 		parentPath = undefined;
+		syncedState = undefined;
 		let path = ":memory:";
 		if (isStored) {
 			mkdirSync(databaseDir, { recursive: true });
 			path = join(databaseDir, `${sessionId}.sqlite`);
-			// Session files are named <time>_<ID>.jsonl.
 			const parent = manager.getHeader()?.parentSession;
-			if (parent) parentPath = join(databaseDir, `${basename(parent, ".jsonl").replace(/^[^_]*_/, "")}.sqlite`);
+			if (parent) parentPath = join(databaseDir, `${sessionIdOfFile(parent)}.sqlite`);
 		}
 		history = new History(path);
 		return history;
@@ -161,6 +164,7 @@ export default function opthist(pi: ExtensionAPI) {
 		const target = open(ctx);
 		const file = manager.getSessionFile();
 		target.sync(manager.getEntries() as unknown as Entry[], manager.getLeafId(), { session_id: manager.getSessionId(), cwd: manager.getCwd(), ...(file ? { session_file: file } : {}) });
+		syncedState = stateOf(ctx);
 		if (parentPath) {
 			const path = parentPath;
 			parentPath = undefined;
@@ -228,7 +232,9 @@ export default function opthist(pi: ExtensionAPI) {
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		// Entries can follow the last turn: a user bash command, a model change, or a label.
-		syncQuietly(ctx);
+		// Without such entries nothing is stored: another Pi process can have continued this session, and a sync would set
+		// the current branch back.
+		if (syncedState !== stateOf(ctx)) syncQuietly(ctx);
 		history?.close();
 		history = undefined;
 		sessionId = undefined;
@@ -258,7 +264,7 @@ export default function opthist(pi: ExtensionAPI) {
 		const manager = ctx.sessionManager;
 		const path = resolveSession(session, { id: manager.getSessionId(), path: current.path }, databaseDir, manager.getCwd());
 		if (!path) return read(current);
-		const other = new History(path, { readOnly: true });
+		const other = new History(path, { readOnly: true, immutable: !existsSync(`${path}-wal`) });
 		try {
 			return `${other.sessionLine()}\n\n${read(other)}`;
 		} finally {
@@ -315,8 +321,9 @@ export default function opthist(pi: ExtensionAPI) {
 						ctx.ui.notify("opthist-sessions: this session uses that database. It cannot be deleted here.", "warning");
 						continue;
 					}
-					const running = existsSync(`${session.path}-wal`)
-						? "\n\nA -wal file exists: another Pi process may still use this session. Its later writes will be lost."
+					// A reader can leave an empty -wal file.
+					const running = (statSync(`${session.path}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 0
+						? "\n\nThe -wal file is not empty: another Pi process may still use this session. Its later writes will be lost."
 						: "";
 					const confirmed = await ctx.ui.confirm("Delete opthist database", `${sessionDetails(session)}${running}\n\nThis cannot be undone.`);
 					if (!confirmed) continue;

@@ -1,10 +1,11 @@
 // /opthist-cleanup: databases whose original session no longer exists.
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { changedAt, deleteSession, History, type SessionInfo } from "./db.ts";
 
 const smallRows = 3;
 const largeShown = 15;
+const headerBytes = 64 * 1024;
 // A database that changed lately can belong to a running session.
 const recentMs = 24 * 60 * 60 * 1000;
 
@@ -21,6 +22,26 @@ export function sessionFileFinder(sessionsDir: string): SessionExists {
 	}
 	if (ids.size === 0) throw new Error(`No sessions found in ${sessionsDir}. Nothing was deleted.`);
 	return (id, savedPath) => ids.has(id) || (savedPath !== undefined && existsSync(savedPath));
+}
+
+// The header is the first line. A session opened from a file with another name keeps that name, so the name is only used
+// when the file is gone or not readable.
+export function sessionIdOfFile(path: string): string {
+	try {
+		const buffer = Buffer.alloc(headerBytes);
+		const fd = openSync(path, "r");
+		let length: number;
+		try {
+			length = readSync(fd, buffer, 0, headerBytes, 0);
+		} finally {
+			closeSync(fd);
+		}
+		const header = JSON.parse(buffer.toString("utf8", 0, length).split("\n", 1)[0]);
+		if (typeof header.id === "string") return header.id;
+	} catch {
+		// The name is used.
+	}
+	return basename(path, ".jsonl").replace(/^[^_]*_/, "");
 }
 
 export interface Orphan {

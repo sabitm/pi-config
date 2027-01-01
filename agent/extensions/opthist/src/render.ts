@@ -209,7 +209,12 @@ export function paginate(text: string, pageChars: number): string[] {
 	return pages;
 }
 
-export const oneLine = (text: string) => text.replace(/\s*\n\s*/g, " ").trim();
+// Terminal colors and other control characters break the lists that show this text.
+export const oneLine = (text: string) =>
+	text
+		.replace(/\x1b\[[0-9;]*[A-Za-z]|[\x00-\x08\x0e-\x1f\x7f-\x9f]/g, "")
+		.replace(/\s*[\r\n\v\f]\s*/g, " ")
+		.trim();
 
 // The text has no counts, so it stays the same for the whole session and does not break the prompt cache.
 // databaseDir is undefined in the eval, whose tools have no session parameter.

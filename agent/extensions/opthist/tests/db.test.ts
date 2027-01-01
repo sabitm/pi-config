@@ -549,6 +549,24 @@ describe("auto summaries", () => {
 		expect(h.page()).toContain("Summary: from main");
 	});
 
+	test("do not count a system message as the end of a row", () => {
+		const h = new History(":memory:");
+		const entries = [message("u1", null, "user", "a"), message("a1", "u1", "assistant", text("done")), message("s1", "a1", "system", "new prompt"), message("u2", "s1", "user", "b")];
+		h.sync(entries.slice(0, 2), "a1");
+		h.setAutoSummary("u1", "all", h.lastMessageSeq(1));
+		h.sync(entries, "u2");
+		expect(h.autoRows().map((r) => r.row)).toEqual([2]);
+	});
+
+	test("write the row before again after a rewind cut it", () => {
+		const h = new History(":memory:");
+		const entries = [message("u1", null, "user", "a"), message("a1", "u1", "assistant", text("step")), message("t1", "a1", "toolResult", text("x")), message("a2", "t1", "assistant", text("done"))];
+		h.sync(entries, "a2");
+		h.setAutoSummary("u1", "all", h.lastMessageSeq(1));
+		h.sync([message("u2", "t1", "user", "b")], "u2");
+		expect(h.autoRows().map((r) => r.row)).toEqual([2, 1]);
+	});
+
 	test("write the row before again when its summary misses the last messages", () => {
 		const h = new History(":memory:");
 		const entries = [message("u1", null, "user", "a"), message("a1", "u1", "assistant", text("step")), message("a2", "a1", "assistant", text("done")), message("u2", "a2", "user", "b")];

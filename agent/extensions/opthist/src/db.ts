@@ -85,6 +85,20 @@ function updateViews(db: DatabaseSync) {
 	db.exec(views(false));
 }
 
+// busy_timeout does not cover this statement when two processes create the same database at the same moment.
+function useWal(db: DatabaseSync) {
+	const end = Date.now() + busyTimeoutMs;
+	for (;;) {
+		try {
+			db.exec("PRAGMA journal_mode = WAL");
+			return;
+		} catch (error) {
+			if (!(error instanceof Error && error.message.includes("locked")) || Date.now() > end) throw error;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+		}
+	}
+}
+
 // Databases created before the through_seq column existed.
 function addThroughSeq(db: DatabaseSync) {
 	const columns = db.prepare("PRAGMA table_info(row_summaries)").all();
@@ -275,7 +289,7 @@ export class History {
 		this.db = new DatabaseSync(path);
 		this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 		// WAL lets sqlite3 read while Pi writes.
-		if (path !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL");
+		if (path !== ":memory:") useWal(this.db);
 		// One transaction, because another Pi process can open the database at the same moment.
 		this.db.exec("BEGIN IMMEDIATE");
 		this.db.exec(schema);
@@ -339,8 +353,8 @@ export class History {
 	}
 
 	// Rows that auto mode writes after a turn: the newest one, unless another writer did it, and the one before it if it
-	// has no summary (its call failed, or the session ended first) or one that misses its last messages (it was written
-	// while the row still ran). A row can have several turns, so its own summary of the newest row is written again, also
+	// has no summary (its call failed, or the session ended first) or one that ends at another message than the row
+	// (it was written while the row still ran, or a rewind cut the row). A row can have several turns, so its own summary of the newest row is written again, also
 	// one that a fork copied from its parent.
 	autoRows(): { row: number; userEntryId: string }[] {
 		return this.db
@@ -349,13 +363,14 @@ export class History {
 			.filter((r, i) => {
 				if (r.source === null) return true;
 				if (i === 0) return r.source === "auto" || r.source === "copied";
-				return r.source === "auto" && r.through_seq !== null && Number(r.through_seq) < (this.lastMessageSeq(Number(r.row)) ?? 0);
+				return r.source === "auto" && r.through_seq !== null && Number(r.through_seq) !== this.lastMessageSeq(Number(r.row));
 			})
 			.map((r) => ({ row: Number(r.row), userEntryId: String(r.user_entry_id) }));
 	}
 
+	// Pi writes a changed system prompt before the next user message, so it would count as the end of the row before.
 	lastMessageSeq(row: number): number | undefined {
-		const found = this.db.prepare("SELECT MAX(b.seq) AS seq FROM rows r JOIN branch b ON b.seq BETWEEN r.first_seq AND r.last_seq WHERE r.row = ? AND b.type = 'message'").get(row);
+		const found = this.db.prepare("SELECT MAX(b.seq) AS seq FROM rows r JOIN branch b ON b.seq BETWEEN r.first_seq AND r.last_seq WHERE r.row = ? AND b.type = 'message' AND b.role IS NOT 'system'").get(row);
 		return found?.seq == null ? undefined : Number(found.seq);
 	}
 

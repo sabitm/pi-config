@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { cleanupChoice, deleteOrphans, findOrphans, sessionFileFinder } from "../src/cleanup.ts";
+import { cleanupChoice, deleteOrphans, findOrphans, sessionFileFinder, sessionIdOfFile } from "../src/cleanup.ts";
 import { History } from "../src/db.ts";
 import { expect } from "./expect.ts";
 
@@ -70,6 +70,17 @@ describe("opthist-cleanup", () => {
 		withFolders((_dir, sessions) => {
 			expect(() => sessionFileFinder(sessions)).toThrow("No sessions found");
 			expect(() => sessionFileFinder(join(sessions, "missing"))).toThrow("No sessions found");
+		});
+	});
+});
+
+describe("sessionIdOfFile", () => {
+	test("reads the header, and uses the file name when the file is gone", () => {
+		withFolders((dir) => {
+			const path = join(dir, "my_session.jsonl");
+			writeFileSync(path, `${JSON.stringify({ type: "session", id: "abc" })}\n{"type":"message"}\n`);
+			expect(sessionIdOfFile(path)).toBe("abc");
+			expect(sessionIdOfFile(join(dir, "2027-01-01T00-00-00-000Z_def.jsonl"))).toBe("def");
 		});
 	});
 });

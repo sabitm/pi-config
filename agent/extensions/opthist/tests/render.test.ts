@@ -1,5 +1,5 @@
 import { describe, test } from "node:test";
-import { clipMiddle, cutItem, head, paginate, addNote, entryText, noteText, rowSummaryGuideline, rowSummaryPrompt, rowSummarySaved, serializeMessage } from "../src/render.ts";
+import { clipMiddle, cutItem, head, oneLine, paginate, addNote, entryText, noteText, rowSummaryGuideline, rowSummaryPrompt, rowSummarySaved, serializeMessage } from "../src/render.ts";
 import { expect } from "./expect.ts";
 
 describe("serializeMessage", () => {
@@ -71,5 +71,11 @@ describe("text cuts", () => {
 			expect(isWhole(clipMiddle(text, 1002))).toBe(true);
 			expect(isWhole(head(text, 301))).toBe(true);
 		}
+	});
+});
+
+describe("oneLine", () => {
+	test("removes colors, control characters, and line breaks", () => {
+		expect(oneLine("\x1b[31mred\x1b[0m\x07 a\r\n  b\tc ")).toBe("red a b\tc");
 	});
 });
