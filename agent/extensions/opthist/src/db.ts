@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { clipMiddle, contextEdits, cutItem, type Entry, entryMessage, entryText, type Message, oneLine, openToolName, pageToolName, paginate, type Part, searchDocs, serializeMessage, type ShowItem, userPrefix } from "./render.ts";
+import { clipMiddle, contextEdits, cutItem, type Entry, entryMessage, entryText, head, type Message, oneLine, openToolName, pageToolName, paginate, type Part, searchDocs, serializeMessage, type ShowItem, userPrefix } from "./render.ts";
 
 export const pageRows = 20;
 export const partChars = 20000;
@@ -17,13 +17,17 @@ const requestChars = 300;
 const firstRequestChars = 150;
 // Session IDs have the form 01a206fc-c00a-75fe-...: 13 characters keep the first two groups.
 const sessionIdChars = 13;
+// Subagents and a second Pi process can write the same database.
+const busyTimeoutMs = 5000;
 const queryMaxRows = 100;
 const queryMaxChars = 20000;
 
 // branch: the parent chain of meta.leaf_id. Ordering by seq is chain order only because Pi appends a child after
 // its parent, so sync must insert entries in file order.
-// rows: one line for each user message on the branch. A row ends just before the next user message.
+// rows: one line for each user message on the branch. A row ends just before the next user message. Row 1 also has the
+// entries before its user message, so that the tools can reach them.
 // request skips the "[User]: " prefix that entryText writes.
+// through_seq: the newest message that a summary of auto mode includes.
 const schema = `
 CREATE TABLE IF NOT EXISTS entries (
 	seq INTEGER PRIMARY KEY,
@@ -39,7 +43,8 @@ CREATE TABLE IF NOT EXISTS row_summaries (
 	user_entry_id TEXT PRIMARY KEY,
 	summary TEXT NOT NULL,
 	updated_at TEXT NOT NULL,
-	source TEXT NOT NULL DEFAULT 'model'
+	source TEXT NOT NULL DEFAULT 'model',
+	through_seq INTEGER
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 `;
@@ -47,28 +52,44 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 // UNION, not UNION ALL: a parent loop in stored data ends after one round instead of running forever.
 // temp: a read-only connection cannot change the stored views, so it reads through temporary ones, which SQLite
 // finds first. Databases from before this change still have UNION ALL views.
-const views = (temp: boolean) => {
+const viewSql = (temp: boolean) => {
 	const kind = temp ? "TEMP VIEW" : "VIEW";
-	return `
-CREATE ${kind} branch AS
+	return {
+		branch: `CREATE ${kind} branch AS
 WITH RECURSIVE chain(id) AS (
 	SELECT value FROM meta WHERE key = 'leaf_id'
 	UNION
 	SELECT e.parent_id FROM entries e JOIN chain c ON e.id = c.id WHERE e.parent_id IS NOT NULL
 )
-SELECT e.* FROM entries e JOIN chain c ON e.id = c.id ORDER BY e.seq;
-CREATE ${kind} rows AS
+SELECT e.* FROM entries e JOIN chain c ON e.id = c.id ORDER BY e.seq`,
+		rows: `CREATE ${kind} rows AS
 WITH b AS (SELECT seq, id, type, role, timestamp, text, LAG(seq) OVER (ORDER BY seq) AS prev_seq FROM branch),
 starts AS (
 	SELECT seq, id, timestamp, text, ROW_NUMBER() OVER (ORDER BY seq) AS row, LEAD(prev_seq) OVER (ORDER BY seq) AS end_seq
 	FROM b WHERE type = 'message' AND role = 'user'
 )
-SELECT s.row, s.id AS user_entry_id, s.timestamp, s.seq AS first_seq,
+SELECT s.row, s.id AS user_entry_id, s.timestamp, CASE s.row WHEN 1 THEN (SELECT MIN(seq) FROM b) ELSE s.seq END AS first_seq,
 	COALESCE(s.end_seq, (SELECT MAX(seq) FROM b)) AS last_seq,
 	substr(s.text, ${userPrefix.length + 1}, ${requestChars}) AS request, r.summary
-FROM starts s LEFT JOIN row_summaries r ON r.user_entry_id = s.id;
-`;
+FROM starts s LEFT JOIN row_summaries r ON r.user_entry_id = s.id`,
+	};
 };
+
+const views = (temp: boolean) => Object.values(viewSql(temp)).map((sql) => `${sql};`).join("\n");
+
+// Changed only when needed: a changed view makes every other connection read the schema again.
+function updateViews(db: DatabaseSync) {
+	const stored = new Map(db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'view'").all().map((row) => [String(row.name), String(row.sql)]));
+	if (Object.entries(viewSql(false)).every(([name, sql]) => stored.get(name) === sql)) return;
+	db.exec("DROP VIEW IF EXISTS rows; DROP VIEW IF EXISTS branch;");
+	db.exec(views(false));
+}
+
+// Databases created before the through_seq column existed.
+function addThroughSeq(db: DatabaseSync) {
+	const columns = db.prepare("PRAGMA table_info(row_summaries)").all();
+	if (!columns.some((column) => column.name === "through_seq")) db.exec("ALTER TABLE row_summaries ADD COLUMN through_seq INTEGER");
+}
 
 const roleOf = (entry: Entry): string | null => {
 	if (entry.type === "message") return (entry.message as { role?: string } | undefined)?.role ?? null;
@@ -76,7 +97,11 @@ const roleOf = (entry: Entry): string | null => {
 	return null;
 };
 
-export type SummarySource = "model" | "backfill";
+export type SummarySource = "model" | "backfill" | "copied";
+
+// A compaction summary is shown as an item of its row, but it is left out of the text for a row summary: it is about
+// older rows.
+const compactionMessage = (entry: Entry): Message | undefined => (entry.type === "compaction" ? { role: "compaction", content: String(entry.summary ?? "") } : undefined);
 
 const requiredObjects = ["table:entries", "table:row_summaries", "table:meta", "view:branch", "view:rows"];
 
@@ -238,6 +263,7 @@ export class History {
 				source.searchParams.set("immutable", "1");
 			}
 			this.db = new DatabaseSync(source, { readOnly: true });
+			this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 			const found = new Set(this.db.prepare("SELECT type || ':' || name AS object FROM sqlite_master").all().map((row) => String(row.object)));
 			if (requiredObjects.some((object) => !found.has(object))) {
 				this.db.close();
@@ -247,14 +273,18 @@ export class History {
 			return;
 		}
 		this.db = new DatabaseSync(path);
+		this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 		// WAL lets sqlite3 read while Pi writes.
 		if (path !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL");
+		// One transaction, because another Pi process can open the database at the same moment.
+		this.db.exec("BEGIN IMMEDIATE");
 		this.db.exec(schema);
-		this.db.exec("DROP VIEW IF EXISTS rows; DROP VIEW IF EXISTS branch;");
-		this.db.exec(views(false));
 		// Databases created before the source column existed. Their summaries came from row_summary.
 		const columns = this.db.prepare("PRAGMA table_info(row_summaries)").all();
 		if (!columns.some((column) => column.name === "source")) this.db.exec("ALTER TABLE row_summaries ADD COLUMN source TEXT NOT NULL DEFAULT 'model'");
+		addThroughSeq(this.db);
+		updateViews(this.db);
+		this.db.exec("COMMIT");
 		for (const row of this.db.prepare("SELECT id FROM entries").all()) this.known.add(row.id as string);
 	}
 
@@ -263,7 +293,7 @@ export class History {
 		const insert = this.db.prepare("INSERT OR IGNORE INTO entries (id, parent_id, type, role, timestamp, text, json) VALUES (?, ?, ?, ?, ?, ?, ?)");
 		const setMeta = this.db.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value");
 		const added: string[] = [];
-		this.db.exec("BEGIN");
+		this.db.exec("BEGIN IMMEDIATE");
 		try {
 			for (const entry of entries) {
 				if (this.known.has(entry.id)) continue;
@@ -292,24 +322,51 @@ export class History {
 			.run(userEntryId, summary, new Date().toISOString(), source);
 	}
 
+	// A fork has the parent's entries with the same IDs, but not their summaries. A summary this session wrote itself wins.
+	copySummaries(parentPath: string) {
+		const parent = new History(parentPath, { readOnly: true, immutable: !existsSync(`${parentPath}-wal`) });
+		let found: Record<string, unknown>[];
+		try {
+			found = parent.db.prepare("SELECT user_entry_id, summary FROM row_summaries").all();
+		} finally {
+			parent.close();
+		}
+		const own = new Set(this.db.prepare("SELECT user_entry_id FROM row_summaries").all().map((row) => row.user_entry_id));
+		for (const row of found) {
+			const id = String(row.user_entry_id);
+			if (this.known.has(id) && !own.has(id)) this.setSummary(id, String(row.summary), "copied");
+		}
+	}
+
 	// Rows that auto mode writes after a turn: the newest one, unless another writer did it, and the one before it if it
-	// has no summary (its call failed, or the session ended first). A row can have several turns, so its own summary of
-	// the newest row is written again.
+	// has no summary (its call failed, or the session ended first) or one that misses its last messages (it was written
+	// while the row still ran). A row can have several turns, so its own summary of the newest row is written again, also
+	// one that a fork copied from its parent.
 	autoRows(): { row: number; userEntryId: string }[] {
 		return this.db
-			.prepare("SELECT r.row, r.user_entry_id, s.source FROM rows r LEFT JOIN row_summaries s ON s.user_entry_id = r.user_entry_id ORDER BY r.row DESC LIMIT 2")
+			.prepare("SELECT r.row, r.user_entry_id, r.last_seq, s.source, s.through_seq FROM rows r LEFT JOIN row_summaries s ON s.user_entry_id = r.user_entry_id ORDER BY r.row DESC LIMIT 2")
 			.all()
-			.filter((r, i) => r.source === null || (i === 0 && r.source === "auto"))
+			.filter((r, i) => {
+				if (r.source === null) return true;
+				if (i === 0) return r.source === "auto" || r.source === "copied";
+				return r.source === "auto" && r.through_seq !== null && Number(r.through_seq) < (this.lastMessageSeq(Number(r.row)) ?? 0);
+			})
 			.map((r) => ({ row: Number(r.row), userEntryId: String(r.user_entry_id) }));
 	}
 
-	// Replaces only a summary that auto mode wrote.
-	setAutoSummary(userEntryId: string, summary: string): boolean {
+	lastMessageSeq(row: number): number | undefined {
+		const found = this.db.prepare("SELECT MAX(b.seq) AS seq FROM rows r JOIN branch b ON b.seq BETWEEN r.first_seq AND r.last_seq WHERE r.row = ? AND b.type = 'message'").get(row);
+		return found?.seq == null ? undefined : Number(found.seq);
+	}
+
+	// Replaces only a summary that auto mode wrote or that a fork copied. throughSeq is the lastMessageSeq from when the
+	// row was read for the summary.
+	setAutoSummary(userEntryId: string, summary: string, throughSeq?: number): boolean {
 		const result = this.db
 			.prepare(
-				"INSERT INTO row_summaries (user_entry_id, summary, updated_at, source) VALUES (?, ?, ?, 'auto') ON CONFLICT(user_entry_id) DO UPDATE SET summary = excluded.summary, updated_at = excluded.updated_at WHERE source = 'auto'",
+				"INSERT INTO row_summaries (user_entry_id, summary, updated_at, source, through_seq) VALUES (?, ?, ?, 'auto', ?) ON CONFLICT(user_entry_id) DO UPDATE SET summary = excluded.summary, updated_at = excluded.updated_at, source = excluded.source, through_seq = excluded.through_seq WHERE source IN ('auto', 'copied')",
 			)
-			.run(userEntryId, summary, new Date().toISOString());
+			.run(userEntryId, summary, new Date().toISOString(), throughSeq ?? null);
 		return Number(result.changes) > 0;
 	}
 
@@ -383,12 +440,13 @@ export class History {
 		const parse = (rows: Record<string, unknown>[]) => rows.map((r) => JSON.parse(String(r.json)) as Entry);
 		const edits = contextEdits(parse(this.db.prepare("SELECT json FROM branch WHERE type = 'context_edit'").all()));
 		return parse(this.db.prepare("SELECT json FROM branch WHERE seq BETWEEN ? AND ?").all(found.first_seq, found.last_seq))
-			.map((entry) => entryMessage(entry, edits))
+			.map((entry) => compactionMessage(entry) ?? entryMessage(entry, edits))
 			.filter((message) => message !== undefined);
 	}
 
 	private rowMessages(row: number, toolResultMax?: number, showItem?: ShowItem): string {
 		return this.messagesOf(row)
+			.filter((message) => showItem || message.role !== "compaction")
 			.map((message) => serializeMessage(message, toolResultMax, showItem))
 			.filter(Boolean)
 			.join("\n\n");
@@ -414,7 +472,8 @@ export class History {
 		const terms = [...query.matchAll(/"([^"]+)"|[^\s"]+/g)].map((match) => match[1] ?? match[0]).filter((term) => /[\p{L}\p{N}]/u.test(term));
 		if (terms.length === 0) throw new Error("The query has no words.");
 		const rows = this.db.prepare("SELECT row, timestamp, first_seq, last_seq, request, summary FROM rows ORDER BY row").all();
-		if (skipNewest) rows.pop();
+		const skipped = skipNewest ? rows.pop() : undefined;
+		const note = skipped ? ` The newest row #${skipped.row} is not searched. Use ${openToolName} to read it.` : "";
 		const entries = this.db.prepare("SELECT seq, json FROM branch").all();
 		const edits = contextEdits(this.db.prepare("SELECT json FROM branch WHERE type = 'context_edit'").all().map((r) => JSON.parse(String(r.json)) as Entry));
 		const index = new DatabaseSync(":memory:");
@@ -428,8 +487,7 @@ export class History {
 				while (at < entries.length && Number(entries[at].seq) < Number(row.first_seq)) at++;
 				for (; at < entries.length && Number(entries[at].seq) <= Number(row.last_seq); at++) {
 					const entry = JSON.parse(String(entries[at].json)) as Entry;
-					if (entry.type === "compaction") insert.run(String(entry.summary ?? ""), "Compaction summary", null, row.row);
-					const message = entryMessage(entry, edits);
+					const message = compactionMessage(entry) ?? entryMessage(entry, edits);
 					if (!message) continue;
 					const found = searchDocs(message, nextItem);
 					nextItem = found.nextItem;
@@ -439,7 +497,7 @@ export class History {
 			index.exec("COMMIT");
 			const match = terms.map((term) => `"${term}"`).join(" OR ");
 			const total = Number(index.prepare("SELECT COUNT(DISTINCT row) AS n FROM docs WHERE docs MATCH ?").get(match)!.n);
-			if (total === 0) return "No row matches. Try other words, for example synonyms. Parts of words do not match.";
+			if (total === 0) return `No row matches. Try other words, for example synonyms. Parts of words do not match.${note}`;
 			const hits = new Map<number, string[]>();
 			for (const hit of index.prepare(`SELECT row, kind, item, snippet(docs, 0, '', '', '...', ${snippetTokens}) AS part FROM docs WHERE docs MATCH ? ORDER BY rank`).iterate(match)) {
 				const row = Number(hit.row);
@@ -448,15 +506,15 @@ export class History {
 					if (hits.size === searchRows) continue;
 					hits.set(row, lines);
 				}
-				if (lines.length < searchHits) lines.push(`  ${hit.item === null ? "" : `item ${hit.item}, `}${hit.kind}: ${oneLine(String(hit.part)).slice(0, snippetChars)}`);
+				if (lines.length < searchHits) lines.push(`  ${hit.item === null ? "" : `item ${hit.item}, `}${hit.kind}: ${head(oneLine(String(hit.part)), snippetChars)}`);
 				if (hits.size === searchRows && [...hits.values()].every((found) => found.length === searchHits)) break;
 			}
 			const byRow = new Map(rows.map((row) => [Number(row.row), row]));
 			return [
-				`${total} rows have at least one of the words${total > hits.size ? `, best ${hits.size} shown` : ""}, best first. Use ${openToolName} with row, and with item when a line has one, for the full text.`,
+				`${total} rows have at least one of the words${total > hits.size ? `, best ${hits.size} shown` : ""}, best first. Use ${openToolName} with row, and with item when a line has one, for the full text.${note}`,
 				...[...hits].map(([row, lines]) => {
 					const { timestamp, request } = byRow.get(row)!;
-					return [`#${row} (${timeOf(timestamp)}) Request: ${oneLine(String(request ?? "")).slice(0, searchRequestChars)}`, ...lines].join("\n");
+					return [`#${row} (${timeOf(timestamp)}) Request: ${head(oneLine(String(request ?? "")), searchRequestChars)}`, ...lines].join("\n");
 				}),
 			].join("\n\n");
 		} finally {

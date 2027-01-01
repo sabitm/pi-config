@@ -3,7 +3,7 @@
 // The main model saves one summary per row with row_summary, and reads history back with history_page,
 // history_search, and history_open. Rows are not merged.
 import { existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { uuidv7 } from "@earendil-works/pi-ai";
 import { DynamicBorder, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, Key, matchesKey, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
@@ -25,7 +25,12 @@ const textResult = (text: string) => ({ content: [{ type: "text" as const, text 
 
 type Registry = ExtensionContext["modelRegistry"];
 
-async function askSummary(registry: Registry, model: NonNullable<ExtensionContext["model"]>, target: History, row: number): Promise<string> {
+// Undefined when the row is no longer on the current branch. through is the newest message that the prompt includes.
+async function askSummary(registry: Registry, model: NonNullable<ExtensionContext["model"]>, target: History, userEntryId: string): Promise<{ summary: string; through?: number } | undefined> {
+	// By entry ID: after tree navigation, the row number can belong to another request.
+	const row = target.rowOf(userEntryId);
+	if (row === undefined) return undefined;
+	const through = target.lastMessageSeq(row);
 	// Half of the context window, at 4 characters for each token.
 	const maxChars = Math.min(backfillMaxChars, (model.contextWindow || backfillMaxChars) * 2);
 	const user = rowSummaryPrompt(target.rowText(row, backfillToolResultChars, maxChars), target.previousRow(row, previousMaxChars));
@@ -43,7 +48,7 @@ async function askSummary(registry: Registry, model: NonNullable<ExtensionContex
 		.join("\n")
 		.trim();
 	if (!summary) throw new Error("empty summary");
-	return summary;
+	return { summary, through };
 }
 
 type SessionChoice = { action: "delete" | "details"; index: number } | null;
@@ -124,16 +129,28 @@ export default function opthist(pi: ExtensionAPI) {
 	// Auto summaries run one after the other, so two calls never write the same row at once.
 	let autoQueue: Promise<void> = Promise.resolve();
 
-	// A session without a file (--no-session) gets an in-memory database.
+	// The database of the session that this one was forked from, until its summaries are copied.
+	let parentPath: string | undefined;
+
+	// In memory for a session without a file (--no-session), and until the first user message. Pi writes the session file
+	// late, and /opthist-cleanup in another process deletes databases that have no session file.
 	const open = (ctx: ExtensionContext): History => {
 		const manager = ctx.sessionManager;
-		if (history && sessionId === manager.getSessionId()) return history;
+		const isSame = sessionId === manager.getSessionId();
+		if (history && isSame && history.path !== ":memory:") return history;
+		const isStored = manager.getSessionFile() !== undefined && manager.getEntries().some((entry) => isUserStart(entry as unknown as Entry));
+		if (history && isSame && !isStored) return history;
 		history?.close();
+		history = undefined;
 		sessionId = manager.getSessionId();
+		parentPath = undefined;
 		let path = ":memory:";
-		if (manager.getSessionFile()) {
+		if (isStored) {
 			mkdirSync(databaseDir, { recursive: true });
 			path = join(databaseDir, `${sessionId}.sqlite`);
+			// Session files are named <time>_<ID>.jsonl.
+			const parent = manager.getHeader()?.parentSession;
+			if (parent) parentPath = join(databaseDir, `${basename(parent, ".jsonl").replace(/^[^_]*_/, "")}.sqlite`);
 		}
 		history = new History(path);
 		return history;
@@ -144,6 +161,11 @@ export default function opthist(pi: ExtensionAPI) {
 		const target = open(ctx);
 		const file = manager.getSessionFile();
 		target.sync(manager.getEntries() as unknown as Entry[], manager.getLeafId(), { session_id: manager.getSessionId(), cwd: manager.getCwd(), ...(file ? { session_file: file } : {}) });
+		if (parentPath) {
+			const path = parentPath;
+			parentPath = undefined;
+			if (existsSync(path)) target.copySummaries(path);
+		}
 		return target;
 	};
 
@@ -160,13 +182,21 @@ export default function opthist(pi: ExtensionAPI) {
 		const { warning, ...saved } = readConfig(configPath);
 		config = saved;
 		if (warning && ctx.hasUI) ctx.ui.notify(`opthist: ${warning}`, "warning");
-		if (config.mode !== "main") showRowSummaryTool(false);
+		showRowSummaryTool(config.mode === "main");
 		syncQuietly(ctx);
 	});
+	// Pi restores the tools that the chosen branch recorded, which can turn row_summary on or off.
+	pi.on("session_tree", (_event, ctx) => {
+		showRowSummaryTool(config.mode === "main");
+		syncQuietly(ctx);
+	});
+	pi.on("session_compact", (_event, ctx) => syncQuietly(ctx));
 	pi.on("turn_end", (_event, ctx) => syncQuietly(ctx));
 	pi.on("agent_end", (_event, ctx) => syncQuietly(ctx));
 	const showRowSummaryTool = (shown: boolean) => {
-		const others = pi.getActiveTools().filter((name) => name !== rowSummaryTool.name);
+		const active = pi.getActiveTools();
+		if (active.includes(rowSummaryTool.name) === shown) return;
+		const others = active.filter((name) => name !== rowSummaryTool.name);
 		pi.setActiveTools(shown ? [...others, rowSummaryTool.name] : others);
 	};
 
@@ -175,11 +205,11 @@ export default function opthist(pi: ExtensionAPI) {
 			if (history !== target) return;
 			const model = config.model === undefined ? active : findModel(registry, config.model);
 			if (!model) throw new Error("no active model");
-			for (const { row, userEntryId } of target.autoRows()) {
-				const summary = await askSummary(registry, model, target, row);
+			for (const { userEntryId } of target.autoRows()) {
+				const asked = await askSummary(registry, model, target, userEntryId);
 				// session_shutdown or a session switch closes the database.
 				if (history !== target) return;
-				target.setAutoSummary(userEntryId, summary);
+				if (asked) target.setAutoSummary(userEntryId, asked.summary, asked.through);
 			}
 		} catch (error) {
 			if (history === target && ctx.hasUI) ctx.ui.notify(`opthist: no summary: ${error instanceof Error ? error.message : String(error)}`, "warning");
@@ -187,16 +217,18 @@ export default function opthist(pi: ExtensionAPI) {
 	};
 
 	pi.on("agent_settled", async (_event, ctx) => {
+		syncQuietly(ctx);
 		// Without a session file the database ends with the process.
 		if (config.mode !== "auto" || !ctx.sessionManager.getSessionFile()) return;
-		syncQuietly(ctx);
 		const target = open(ctx);
 		const { modelRegistry: registry, model } = ctx;
 		autoQueue = autoQueue.then(() => writeAutoSummaries(ctx, target, registry, model));
 		// Without a UI, Pi exits after this handler. With one, the user does not wait.
 		if (!ctx.hasUI) await autoQueue;
 	});
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (_event, ctx) => {
+		// Entries can follow the last turn: a user bash command, a model change, or a label.
+		syncQuietly(ctx);
 		history?.close();
 		history = undefined;
 		sessionId = undefined;
@@ -361,34 +393,27 @@ export default function opthist(pi: ExtensionAPI) {
 				if (!confirmed) return;
 				const failed: string[] = [];
 				let written = 0;
-				let stopped = false;
 				try {
 					for (const [k, { row, userEntryId }] of rows.entries()) {
-						// session_shutdown or a session switch replaces the database this loop writes to.
-						if (history !== target) {
-							stopped = true;
-							break;
-						}
 						ctx.ui.setStatus("opthist", `opthist backfill: ${k + 1} of ${rows.length}`);
 						try {
-							const summary = await askSummary(ctx.modelRegistry, model, target, row);
-							if (history !== target) {
-								stopped = true;
-								break;
-							}
-							target.setSummary(userEntryId, summary, "backfill");
+							const asked = await askSummary(ctx.modelRegistry, model, target, userEntryId);
+							// A session switch closed the database and made ctx stale: each use of ctx throws.
+							if (history !== target) return;
+							if (!asked) throw new Error("not on the current branch any more");
+							target.setSummary(userEntryId, asked.summary, "backfill");
 							written++;
 						} catch (error) {
+							if (history !== target) return;
 							failed.push(`#${row} (${error instanceof Error ? error.message : String(error)})`);
 						}
 					}
 				} finally {
-					ctx.ui.setStatus("opthist", undefined);
+					if (history === target) ctx.ui.setStatus("opthist", undefined);
 				}
 				const parts = [`opthist-backfill: wrote ${written} of ${rows.length} summaries.`];
 				if (failed.length > 0) parts.push(`${failed.length} failed: ${failed.join(", ")}.`);
-				if (stopped) parts.push("Stopped: the session changed.");
-				ctx.ui.notify(parts.join(" "), failed.length > 0 || stopped ? "warning" : "info");
+				ctx.ui.notify(parts.join(" "), failed.length > 0 ? "warning" : "info");
 			} catch (error) {
 				ctx.ui.notify(`opthist-backfill: ${error instanceof Error ? error.message : String(error)}`, "error");
 			}

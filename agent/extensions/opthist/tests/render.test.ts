@@ -1,5 +1,5 @@
 import { describe, test } from "node:test";
-import { addNote, entryText, noteText, rowSummaryGuideline, rowSummaryPrompt, rowSummarySaved, serializeMessage } from "../src/render.ts";
+import { clipMiddle, cutItem, head, paginate, addNote, entryText, noteText, rowSummaryGuideline, rowSummaryPrompt, rowSummarySaved, serializeMessage } from "../src/render.ts";
 import { expect } from "./expect.ts";
 
 describe("serializeMessage", () => {
@@ -56,5 +56,20 @@ describe("row summary prompts", () => {
 	test("the live guideline still tells the model to call row_summary", () => {
 		expect(rowSummaryGuideline).toContain("Before you write your last message of the turn, call row_summary once. Then write the message. Do this also when the message is a plan, a question, or a choice for the user. Write: the request");
 		expect(rowSummarySaved(3)).toBe("Saved the summary of row #3. Now write your message to the user. If you already wrote it, do not repeat it.");
+	});
+});
+
+describe("text cuts", () => {
+	test("never split a surrogate pair", () => {
+		const isWhole = (text: string) => text.isWellFormed();
+		const emoji = "\u{1F600}".repeat(3000);
+		for (const shift of ["", "x"]) {
+			const text = shift + emoji;
+			expect(paginate(text, 1001).every(isWhole)).toBe(true);
+			expect(paginate(text, 1001).join("")).toBe(text);
+			expect(isWhole(cutItem(text, 1))).toBe(true);
+			expect(isWhole(clipMiddle(text, 1002))).toBe(true);
+			expect(isWhole(head(text, 301))).toBe(true);
+		}
 	});
 });

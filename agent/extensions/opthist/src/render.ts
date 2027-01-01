@@ -64,16 +64,26 @@ function partsText(content: string | Part[] | undefined): string {
 		.join("\n");
 }
 
+// A cut between the two halves of a surrogate pair (an emoji, for example) moves before the pair.
+function cutAt(text: string, index: number): number {
+	const isPair = /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(text.slice(Math.max(0, index - 1), index + 1));
+	return isPair ? index - 1 : index;
+}
+
+export const head = (text: string, max: number) => text.slice(0, cutAt(text, max));
+const tail = (text: string, max: number) => text.slice(cutAt(text, text.length - max));
+
 function clip(text: string, max: number | undefined): string {
 	if (max === undefined || text.length <= max) return text;
-	return `${text.slice(0, max)}\n[... ${text.length - max} more characters]`;
+	return `${head(text, max)}\n[... ${text.length - max} more characters]`;
 }
 
 export const userPrefix = "[User]: ";
 
 export function clipMiddle(text: string, max: number): string {
 	if (text.length <= max) return text;
-	return `${text.slice(0, max / 2)}\n[...]\n${text.slice(-max / 2)}`;
+	const half = Math.floor(max / 2);
+	return `${head(text, half)}\n[...]\n${tail(text, half)}`;
 }
 
 export const itemMaxChars = 1000;
@@ -86,7 +96,7 @@ export function cutItem(text: string, item: number): string {
 	if (text.length <= itemMaxChars) return text;
 	const half = itemMaxChars / 2;
 	const cut = (text.length - itemMaxChars).toLocaleString("en-US");
-	return `${text.slice(0, half)}\n[... ${cut} characters cut. Use item ${item} to see all ...]\n${text.slice(-half)}`;
+	return `${head(text, half)}\n[... ${cut} characters cut. Use item ${item} to see all ...]\n${tail(text, half)}`;
 }
 
 // toolResultMax undefined keeps tool results in full. Thinking blocks and history tool output are always left out.
@@ -117,10 +127,15 @@ export function serializeMessage(message: Message, toolResultMax?: number, showI
 			return `[Message ${message.customType ?? ""}]: ${partsText(message.content)}`;
 		case "branchSummary":
 			return `[Branch summary]: ${message.summary ?? ""}`;
+		case "compaction":
+			return resultText("[Compaction summary]: ", partsText(message.content));
 		default:
 			return "";
 	}
 }
+
+// Tool arguments are JSON. Its escapes would join a word to the letter before it: "\\nimport" would be indexed as "nimport".
+const unescapeJson = (text: string) => text.replace(/\\(?:([nrtbf])|u[0-9a-f]{4}|(.))/g, (_match, space?: string, char?: string) => (space ? " " : (char ?? " ")));
 
 export type SearchDoc = { kind: string; item: number | null; text: string };
 
@@ -138,7 +153,7 @@ export function searchDocs(message: Message, firstItem: number): { docs: SearchD
 	const rest = serializeMessage(message, undefined, (label, text) => {
 		const item = nextItem++;
 		const tool = /^\[Tool (?:call|result) (.*)\]: $/.exec(label)?.[1];
-		if (tool === undefined || !unsearchedTools.has(tool)) add(`${label}${text}`, item);
+		if (tool === undefined || !unsearchedTools.has(tool)) add(`${label}${label.startsWith("[Tool call ") ? unescapeJson(text) : text}`, item);
 		return "";
 	});
 	if (message.role === "assistant") {
@@ -186,7 +201,7 @@ export function paginate(text: string, pageChars: number): string[] {
 		// Prefer to cut at a line break in the last quarter of the page.
 		if (end < text.length) {
 			const newline = text.lastIndexOf("\n", end);
-			if (newline > start + pageChars * 0.75) end = newline + 1;
+			end = newline > start + pageChars * 0.75 ? newline + 1 : cutAt(text, end);
 		}
 		pages.push(text.slice(start, end));
 		start = end;
@@ -201,7 +216,7 @@ export const oneLine = (text: string) => text.replace(/\s*\n\s*/g, " ").trim();
 export function noteText(path: string, databaseDir?: string): string {
 	return [
 		"## Full history",
-		`Your full history is in the SQLite database ${path}. It is the single source of truth: it has every message of this session, also the messages before this summary. The summary above is incomplete.`,
+		`Your full history is in ${path === ":memory:" ? "an SQLite database in memory" : `the SQLite database ${path}`}. It is the single source of truth: it has every message of this session, also the messages before this summary. The summary above is incomplete.`,
 		`- ${pageToolName} shows row summaries, 20 rows per page, newest first. A row is one user request and the work done for it. Read page 1, then page 2 and later, until you have what you need. Use row numbers (#N) to refer to rows: page contents move when new rows arrive.`,
 		`- ${openToolName} shows the raw messages of one row. Use it when a summary is not enough.`,
 		`- ${searchToolName} finds rows by keyword. Use it when you know a word but not the row.`,
@@ -210,7 +225,8 @@ export function noteText(path: string, databaseDir?: string): string {
 					`- Other sessions have their own databases: ${databaseDir}/<session ID>.sqlite. Read them with the session parameter of ${pageToolName} and ${openToolName}, or with sqlite3 on that path. Do not look for another session's rows in this database.`,
 				]
 			: []),
-		`- If these tools are not enough, query the database directly, for example: sqlite3 ${path} "SELECT ...". Tables: entries, row_summaries. Views: branch (entries on the current branch), rows (one line for each row, with its summary). Before your first query, read the schema: SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view')`,
+		// An in-memory database (--no-session) has no path that another program can open.
+		...(path === ":memory:" ? [] : [`- If these tools are not enough, query the database directly, for example: sqlite3 ${path} "SELECT ...". Tables: entries, row_summaries. Views: branch (entries on the current branch), rows (one line for each row, with its summary). Before your first query, read the schema: SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view')`]),
 	].join("\n");
 }
 

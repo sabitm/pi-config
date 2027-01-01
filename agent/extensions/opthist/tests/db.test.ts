@@ -465,7 +465,7 @@ describe("search", () => {
 		expect(found).toContain("  User: opening the zebra pane");
 		expect(h.open(1, 1, 3)).toContain("zebra found");
 		expect(found).not.toContain("copied");
-		expect(found).not.toContain("#3");
+		expect(found).not.toContain("find the zebra");
 		expect(h.search("zebra")).toContain("#3");
 	});
 
@@ -489,6 +489,28 @@ describe("search", () => {
 		expect(found).toContain("12 rows have at least one of the words, best 10 shown");
 		expect(found.match(/^#/gm)!.length).toBe(10);
 		expect(found.match(/^  /gm)!.length).toBe(30);
+	});
+
+	test("finds words at the start of a line in tool arguments", () => {
+		const h = new History(":memory:");
+		h.sync([message("u1", null, "user", "a"), message("a1", "u1", "assistant", [tool("run", { command: "cd /x\nterraform \"apply\"" })])], "a1");
+		expect(h.search("terraform")).toContain('cd /x terraform "apply"');
+	});
+
+	test("says that the newest row is not searched", () => {
+		const h = build();
+		expect(h.search("giraffe", true)).toContain("The newest row #3 is not searched.");
+		expect(h.search("giraffe")).not.toContain("is not searched");
+	});
+
+	test("finds a compaction summary as an item that open shows, and entries before the first user message", () => {
+		const h = new History(":memory:");
+		h.sync([{ type: "custom_message", id: "c0", parentId: null, customType: "note", content: "zebra" }, message("u1", "c0", "user", "a"), { type: "compaction", id: "k", parentId: "u1", summary: "quokka" }, message("u2", "k", "user", "b")], "u2");
+		expect(h.search("quokka")).toContain("item 1, Compaction summary: quokka");
+		expect(h.open(1, 1, 1)).toContain("[Compaction summary]: quokka");
+		expect(h.rowText(1, 100, 1000)).not.toContain("quokka");
+		expect(h.search("zebra")).toContain("#1");
+		expect(h.open(1)).toContain("[Message note]: zebra");
 	});
 });
 
@@ -525,5 +547,17 @@ describe("auto summaries", () => {
 		expect(h.setAutoSummary("u3", "late")).toBe(false);
 		expect(h.autoRows()).toEqual([]);
 		expect(h.page()).toContain("Summary: from main");
+	});
+
+	test("write the row before again when its summary misses the last messages", () => {
+		const h = new History(":memory:");
+		const entries = [message("u1", null, "user", "a"), message("a1", "u1", "assistant", text("step")), message("a2", "a1", "assistant", text("done")), message("u2", "a2", "user", "b")];
+		h.sync(entries.slice(0, 2), "a1");
+		const through = h.lastMessageSeq(1);
+		h.sync(entries, "u2");
+		h.setAutoSummary("u1", "partial", through);
+		expect(h.autoRows().map((r) => r.row)).toEqual([2, 1]);
+		h.setAutoSummary("u1", "complete", h.lastMessageSeq(1));
+		expect(h.autoRows().map((r) => r.row)).toEqual([2]);
 	});
 });
