@@ -6,6 +6,26 @@
   "packages": [
     "npm:@avifen/computer-use-linux@0.7.77",
     "./packages/pi-codemode-snippets",
-    "npm:pi-subagents@0.91.0"
-  ]
+    "npm:pi-subagents@0.91.0",
+    "npm:@nothumanwork/pi-memory@0.3.0"
+  ],
+  "memory": {
+    "mode": "inject",
+    "capture": {
+      "enabled": true,
+      "model": "airouter/subagent",
+      "onCompact": false
+    },
+    "retrieval": {
+      "model": "off",
+      "maxItems": 6,
+      "budgetTokens": 650
+    },
+    "digest": {
+      "budgetTokens": 650
+    },
+    "dream": {
+      "enabled": false
+    }
+  }
 }

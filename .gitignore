@@ -6,4 +6,5 @@
 /agent/bin
 /agent/install
 /agent/opthist
+/agent/memory/
 /agent/pi-subagents/last-seen-version.json
