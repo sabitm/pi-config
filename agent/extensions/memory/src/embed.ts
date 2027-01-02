@@ -50,8 +50,21 @@ export const defaultLlamaModel = "hf:unsloth/embeddinggemma-2-GGUF/embeddinggemm
 // do not work in llama.cpp b13056.
 export const lightLlamaModel = "hf:bartowski/granite-embedding-107m-multilingual-GGUF/granite-embedding-107m-multilingual-Q8_0.gguf";
 
-export function llamaConfigFromEnv(env: Record<string, string | undefined>): LlamaEmbedConfig | null {
-	const value = env.MEMORY_EMBED_LOCAL?.trim();
+// The museMemory settings block from agent/settings.json, parsed in settings.ts. Settings make
+// local embeddings work without launcher environment variables. The MEMORY_* variables stay as
+// explicit overrides and win over settings, field by field.
+export interface MuseMemorySettings {
+	// Same values as MEMORY_EMBED_LOCAL: "light", "1"/"true", or a GGUF path or hf:/https: URI.
+	embedLocal?: string;
+	// llama-server thread count, same meaning as MEMORY_EMBED_THREADS.
+	embedThreads?: number;
+}
+
+export function llamaConfigFromEnv(
+	env: Record<string, string | undefined>,
+	settings: MuseMemorySettings = {},
+): LlamaEmbedConfig | null {
+	const value = env.MEMORY_EMBED_LOCAL?.trim() || settings.embedLocal;
 	if (!value) return null;
 	const dimensionsRaw = env.MEMORY_EMBED_DIMENSIONS?.trim();
 	let dimensions: number | undefined;
@@ -60,7 +73,7 @@ export function llamaConfigFromEnv(env: Record<string, string | undefined>): Lla
 		if (!Number.isInteger(dimensions) || dimensions <= 0) throw new Error(`MEMORY_EMBED_DIMENSIONS must be a positive integer, got "${dimensionsRaw}".`);
 	}
 	const threadsRaw = env.MEMORY_EMBED_THREADS?.trim();
-	let threads: number | undefined;
+	let threads = settings.embedThreads;
 	if (threadsRaw) {
 		threads = Number(threadsRaw);
 		if (!Number.isInteger(threads) || threads <= 0) throw new Error(`MEMORY_EMBED_THREADS must be a positive integer, got "${threadsRaw}".`);

@@ -12,6 +12,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { mergeHits, type Claim } from "./src/db.ts";
 import { embedConfigFromEnv, HttpEmbedder, llamaConfigFromEnv, localPrefixes, type Embedder } from "./src/embed.ts";
 import { ManagedServerEmbedder } from "./src/server.ts";
+import { parseMuseMemorySettings } from "./src/settings.ts";
 import { searchHistory, sessionTextById } from "./src/history.ts";
 import { renderClaim, renderForget, renderRemembered, renderSearch, renderTidy, renderUnclaimedLine } from "./src/render.ts";
 import { markReviewed, pendingReview } from "./src/review.ts";
@@ -78,12 +79,16 @@ async function withStoreAsync<T>(cwd: string, run: (store: MemoryStore, location
 	}
 }
 
-// The embedder comes from the environment only. An HTTP endpoint wins over a local model. The
+// The embedder comes from the environment and the museMemory settings block. An HTTP endpoint
+// wins over a local model, and MEMORY_* variables override settings. The
 // result is cached for the process: a local model loads once, not once per search. A bad
 // configuration is reported once per call site instead of breaking the extension load. The managed
 // server assets live at the base root, shared by every scope: they hold no project data.
 let embedderCache: { embedder: Embedder | null; error: string | null } | null = null;
 let managedServer: ManagedServerEmbedder | null = null;
+// Set by the extension entry point to Pi's effective settings. Null outside Pi (tests that drive
+// the module directly), where only the environment configures the embedder.
+let settingsProvider: () => unknown = () => null;
 
 function configuredEmbedder(): { embedder: Embedder | null; error: string | null } {
 	if (embedderCache) return embedderCache;
@@ -91,7 +96,7 @@ function configuredEmbedder(): { embedder: Embedder | null; error: string | null
 		const config = embedConfigFromEnv(process.env);
 		if (config) embedderCache = { embedder: new HttpEmbedder(config), error: null };
 		else {
-			const local = llamaConfigFromEnv(process.env);
+			const local = llamaConfigFromEnv(process.env, parseMuseMemorySettings(settingsProvider()));
 			if (local) {
 				const root = baseRoot();
 				managedServer = new ManagedServerEmbedder(local, localPrefixes(local.model, process.env), {
@@ -196,6 +201,7 @@ function verifyQuote(quote: string | undefined, sessionId: string | null): boole
 }
 
 export default function memory(pi: ExtensionAPI) {
+	settingsProvider = () => pi.getSettings();
 	// The managed llama-server stops with the session. The embedder also kills it on process exit,
 	// which covers paths that never reach this event.
 	pi.on("session_shutdown", async () => {
@@ -414,7 +420,7 @@ export default function memory(pi: ExtensionAPI) {
 						? `Semantic search: configuration error: ${error}`
 						: embedder
 							? `Semantic search: ${embedder.name}, ${status.embedded} lines embedded, index ${status.vecVersion ? `sqlite-vec ${status.vecVersion}` : "brute-force cosine (sqlite-vec not loaded; run npm install in the extension directory to enable vec0)"}.`
-							: "Semantic search: off. Set MEMORY_EMBED_URL to an OpenAI-compatible embeddings endpoint, or MEMORY_EMBED_LOCAL=1 for the local EmbeddingGemma model (MEMORY_EMBED_LOCAL=light for the faster granite model) via the managed llama-server.";
+							: "Semantic search: off. Set museMemory.embedLocal in settings.json (\"light\" for the granite model, \"1\" for EmbeddingGemma), or MEMORY_EMBED_URL / MEMORY_EMBED_LOCAL in the environment.";
 					const synthesis = !synthesisExists(location.dir)
 						? "Synthesis: none yet. Run /memory synthesize."
 						: synthesisStale(location.dir, status.active)
@@ -436,7 +442,7 @@ export default function memory(pi: ExtensionAPI) {
 				if (command === "embed") {
 					const { embedder, error } = configuredEmbedder();
 					if (error) throw new Error(error);
-					if (!embedder) throw new Error("No embedder is configured. Set MEMORY_EMBED_URL (and MEMORY_EMBED_MODEL) or MEMORY_EMBED_LOCAL first.");
+					if (!embedder) throw new Error("No embedder is configured. Set museMemory.embedLocal in settings.json, or MEMORY_EMBED_URL / MEMORY_EMBED_LOCAL in the environment, first.");
 					const sync = await withStoreAsync(ctx.cwd, (store) => {
 						reindex(store);
 						return syncEmbeddings(store, embedder);
