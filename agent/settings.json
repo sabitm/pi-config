@@ -12,5 +12,9 @@
   ],
   "extensionChangelogVersions": {
     "{\"source\":\"npm:pi-subagents@0.91.0\",\"scope\":\"user\"}": "0.91.0"
+  },
+  "museMemory": {
+    "embedLocal": "light",
+    "embedThreads": 2
   }
 }
