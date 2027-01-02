@@ -567,7 +567,8 @@ export function getLines(root: string, target: string, fromLine?: number, lineCo
 export const disciplineText = [
 	"## Memory discipline",
 	"",
-	"Use memory_search before you answer from memory when a preference, decision, commitment, or earlier fact may apply. Save each durable fact, preference, decision, commitment, or relationship fact with memory_remember before your final message of the turn. When a new fact replaces a saved claim, pass the old claim ID as supersedes. When a relationship fact names a person or a group, pass person or group with the name the user stated. Do not infer a relationship the user did not state. When a commitment finishes or is dropped, close it with memory_close_commitment: pass the commitment claim ID and the outcome text. Do not save routine progress, tool output, temporary state, or any credential.",
+	"Use the current conversation and loaded memory first. Use memory_search only when relevant saved information is missing, uncertain, or needs verification. Do not repeat a lookup if a previous result still answers the question. Use memory_get only when a search hit lacks context you need.",
+	"Save each durable fact, preference, decision, commitment, or relationship fact with memory_remember before your final message of the turn. When a new fact replaces a saved claim, pass the old claim ID as supersedes. When a relationship fact names a person or a group, pass person or group with the name the user stated. Do not infer a relationship the user did not state. When a commitment finishes or is dropped, close it with memory_close_commitment: pass the commitment claim ID and the outcome text. Do not save routine progress, tool output, temporary state, or any credential.",
 ].join("\n");
 
 // The content that before_agent_start injects: MEMORY.md, the synthesis, the people and group

@@ -29,7 +29,7 @@ export function renderSearch(hits: SearchHit[], historyHits: HistoryHit[], queri
 	const parts = [`Memory search: ${queries.map((query) => `"${query}"`).join(", ")}`];
 	if (semanticNote) parts.push(semanticNote);
 	if (hits.length === 0) {
-		parts.push("## Memories\n\nNo matching memory lines. An empty result does not prove that nothing is saved: the index can lag a recent write. Read MEMORY.md with memory_get when the answer matters.");
+		parts.push("## Memories\n\nNo matching memory lines. An empty result does not prove that nothing is saved: the index can lag a recent write. If a recent save may not be indexed yet, check MEMORY.md with memory_get.");
 	} else {
 		const lines = hits.map((hit) => {
 			const status = hit.claimStatus ?? "unclaimed";
@@ -45,7 +45,7 @@ export function renderSearch(hits: SearchHit[], historyHits: HistoryHit[], queri
 		);
 		parts.push(`## Past conversations\n\nHits come from the opthist databases. A past statement records what was said then. It does not prove that the statement is still true now.\n\n${lines.join("\n\n")}`);
 	}
-	parts.push(`Read a memory hit in full with ${getToolName}. Check where a claim came from with ${explainToolName}.`);
+	parts.push(`Use ${getToolName} only if a hit lacks context you need. Check a claim’s source or replacement with ${explainToolName} if needed.`);
 	return parts.join("\n\n");
 }
 

@@ -9,7 +9,7 @@ export const searchTool = {
 		"Search saved memory and past conversations. Memories come from MEMORY.md, the daily notes, and the people and group pages in the memory store. Keyword results merge with semantic (embedding) results when an embedder is configured through MEMORY_EMBED_URL. Past conversations come from the opthist databases when they exist. Normal search returns active claims and unclaimed lines only. Superseded and closed claims stay out unless historical is true, and then they are labeled with their status. Retracted claims never return. Results give a file path and line, a memory:// URI, a status, and a claim ID when the line holds a claim.",
 	promptSnippet: "Search saved memory and past conversations for facts, preferences, and decisions",
 	promptGuidelines: [
-		`Use ${searchToolName} when a preference, decision, commitment, or earlier fact may apply, even when the user does not name it. Pass one to three queries: keep the first close to the user wording and use short specific names or terms in the others.`,
+		`Use ${searchToolName} only when a relevant saved fact, preference, decision, or commitment is missing, uncertain, or needs verification. Use the current conversation and loaded memory first. Do not repeat a search if a prior result still answers the question. Pass one to three queries: keep the first close to the user wording and use short specific names or terms in the others.`,
 		"A past statement records what was said then. It does not prove that the statement is still true now.",
 		"An empty result does not prove that nothing is saved. The index can lag a recent write.",
 	],
@@ -25,7 +25,7 @@ export const getTool = {
 	label: "Memory get",
 	description: "Read a window of lines from one file in the memory store. The target is a path, a citation such as MEMORY.md#L35, or a memory:// URI from memory_search.",
 	promptSnippet: "Read lines from a memory file by path or citation",
-	promptGuidelines: [`Use ${getToolName} after ${searchToolName} to read a hit with its surrounding context, dates, and current status.`],
+	promptGuidelines: [`Use ${getToolName} if a search hit lacks context you need, or if the user asks to read a saved entry.`],
 	parameters: Type.Object({
 		path: Type.String({ description: "A path in the memory store, a citation such as MEMORY.md#L35, or a memory:// URI." }),
 		from: Type.Optional(Type.Integer({ minimum: 1, description: "First line to read. Overrides the line in a citation." })),
