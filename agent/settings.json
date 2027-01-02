@@ -7,14 +7,16 @@
     "npm:@avifen/computer-use-linux@0.7.77",
     "./packages/pi-codemode-snippets",
     "npm:pi-subagents@0.91.0",
-    "npm:@nothumanwork/pi-memory@0.3.0"
+    { "source": "npm:@nothumanwork/pi-memory@0.3.0", "extensions": [] },
+    "./packages/pi-memory-fast-exit.ts"
   ],
   "memory": {
     "mode": "inject",
     "capture": {
       "enabled": true,
       "model": "airouter/subagent",
-      "onCompact": false
+      "onCompact": false,
+      "timeoutMs": 600000
     },
     "retrieval": {
       "model": "off",
