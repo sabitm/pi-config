@@ -10,6 +10,9 @@
     "./packages/pi-codemode-snippets",
     "npm:pi-subagents@0.91.0"
   ],
+  "subagents": {
+    "defaultModel": "airouter/subagent"
+  },
   "extensionChangelogVersions": {
     "{\"source\":\"npm:pi-subagents@0.91.0\",\"scope\":\"user\"}": "0.91.0"
   },
