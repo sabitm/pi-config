@@ -21,3 +21,27 @@
 - Present information gradually and in a logical order. Keep one topic per paragraph and no more than six sentences when practical. Use parallel vertical lists for multiple items, choices, or steps.
 - Write instructions as direct commands with one action per sentence unless actions must occur together. State necessary conditions before commands. State assumptions, risks, limitations, and results explicitly.
 - Use inclusive, gender-neutral language and American English unless instructed otherwise. These rules do not govern literal code, commands, paths, logs, quotations, or required formats. Accuracy, safety, and necessary context take priority over brevity.
+
+### Subagent Use
+
+- Use a subagent for a bounded investigation, an independent review, or an approved implementation task with clear ownership. Do simple lookups and small edits directly when delegation would take more effort than the work.
+- Use a non-blocking spawn (`async: true`) when you can make useful progress in parallel, the task may take a while, or the child needs extension or MCP tools. For example, ask a child to trace a failure while you reproduce it. Use `subagent_wait` when you reach a step that needs the result.
+- Use a blocking spawn (`async: false`) only when the next step depends on a short, focused result and the child has the tools it needs. For example, ask for a second opinion on one disputed finding before finalizing a review. Launch blocking runs directly, not through Codemode.
+- Launch independent subtasks together in one `subagent` call with `tasks`. Give each child a distinct question or review angle, then compare their findings before acting.
+- Default to fresh context. Fork only when the child needs details from the current conversation that would be hard to capture in a short brief. Keep independent reviews fresh.
+- Give each child a clear question, relevant paths, and a specific deliverable. Keep reviewers read-only and give each file at most one writer.
+- Keep ownership of the result. Inspect stalled runs, redirect or stop them as needed, and verify important findings before acting. Use Senate only when the user explicitly asks for it.
+
+### Codemode Reuse
+
+- Avoid spending tokens rewriting the same Codemode logic. If you expect to rerun a check or workflow in this session, save it as a named function on the first pass. Keep one-off scripts inline.
+- Before recreating a script, check for an existing function with `codemode_scripts` → `list_functions`. If none fits, use `save_function` with a descriptive name and pass changing values through `input`.
+- Import with `// @use <name>` and call `await saved.<name>({ ... })`. Change the inputs rather than copying the body. If the logic changes, update the existing function.
+- Check what a saved function will do before rerunning it. Saving a function does not authorize its side effects.
+- For reuse across sessions, check for an existing runnable snippet first. If none fits and the user approves creating one, follow `snippet-authoring` and run its compilation check.
+
+### History and Memory
+
+- Use `opthist` to recover earlier work when resuming a task or after compaction. Start with `history_page` for an overview or `history_search` for a known term. Use `history_open` only when you need the exact evidence.
+- Use `memory_search` before asking the user to repeat an established preference or decision. Check recalled information against current instructions and project evidence before acting.
+- Leave routine progress, test output, and temporary workarounds in history. Save supported facts, preferences, and decisions only when they will help in a future session. Supersede a claim when it is corrected.
