@@ -7,4 +7,5 @@
 /agent/install
 /agent/opthist
 /agent/memory/
+/agent/memory-muse/
 /agent/pi-subagents/last-seen-version.json

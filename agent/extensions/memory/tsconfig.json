@@ -1,0 +1,1 @@
+{"compilerOptions":{"allowImportingTsExtensions":true,"allowSyntheticDefaultImports":true,"esModuleInterop":true,"lib":["ES2023"],"module":"ESNext","moduleResolution":"Bundler","noEmit":true,"resolveJsonModule":true,"skipLibCheck":true,"strict":true,"target":"ES2022","types":["node"]},"include":["*.ts","src/**/*.ts","tests/**/*.ts"]}

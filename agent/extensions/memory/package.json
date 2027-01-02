@@ -1,0 +1,1 @@
+{"dependencies":{"sqlite-vec":"^0.1.9"},"description":"Long-term memory: curated MEMORY.md, dated notes, claim provenance and supersession, and keyword plus semantic search over saved memory and opthist session history","name":"memory","private":true,"scripts":{"test":"node --test tests/*.test.ts"},"type":"module","version":"0.9.1"}
