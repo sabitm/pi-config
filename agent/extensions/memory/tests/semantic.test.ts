@@ -245,7 +245,7 @@ describe("semantic sync and search", () => {
 });
 
 describe("hybrid merge", () => {
-	const hit = (path: string, line: number): SearchHit => ({ path, line, content: path, score: 1, claimId: null, claimStatus: null });
+	const hit = (path: string, line: number): SearchHit => ({ path, line, content: path, score: 1, claimId: null, claimStatus: null, salience: null });
 
 	test("a hit in both lists ranks first", () => {
 		const merged = mergeHits([hit("a.md", 1), hit("b.md", 2)], [hit("b.md", 2), hit("c.md", 3)], 6);

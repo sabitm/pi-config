@@ -2,6 +2,7 @@
 // projection. This database records where each durable fact came from and what replaced it.
 // No Pi imports, so tests can use this file directly.
 import { DatabaseSync } from "node:sqlite";
+import { salienceOf } from "./salience.ts";
 import { loadVec } from "./vec.ts";
 
 // done and cancelled are closed commitments. The outcome is a superseding claim, linked both ways.
@@ -30,6 +31,8 @@ export interface Claim {
 	// people/ada.md. A claim saved with both a person and a group holds both paths, comma-joined.
 	// Generated page paths never contain a comma, so the join stays parseable.
 	pagePath: string | null;
+	// How many times the same text was saved again after the first save.
+	reinforceCount: number;
 }
 
 export interface SearchHit {
@@ -39,6 +42,8 @@ export interface SearchHit {
 	score: number;
 	claimId: string | null;
 	claimStatus: ClaimStatus | null;
+	// Salience of the claim behind the line, or null for an unclaimed line.
+	salience: number | null;
 }
 
 const schema = `
@@ -58,7 +63,8 @@ CREATE TABLE IF NOT EXISTS claims (
 	replaced_by TEXT,
 	memory_path TEXT,
 	memory_line INTEGER,
-	page_path TEXT
+	page_path TEXT,
+	reinforce_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS entries (
 	path TEXT NOT NULL,
@@ -102,6 +108,7 @@ const toClaim = (row: ClaimRow): Claim => ({
 	memoryPath: row.memory_path == null ? null : String(row.memory_path),
 	memoryLine: row.memory_line == null ? null : Number(row.memory_line),
 	pagePath: row.page_path == null ? null : String(row.page_path),
+	reinforceCount: row.reinforce_count == null ? 0 : Number(row.reinforce_count),
 });
 
 // Search terms: lowercase alphanumeric tokens of length 2 or more. One shared rule for the FTS path and
@@ -175,6 +182,7 @@ export class MemoryDb {
 		const columns = this.db.prepare("PRAGMA table_info(claims)").all().map((row) => String(row.name));
 		if (!columns.includes("page_path")) this.db.exec("ALTER TABLE claims ADD COLUMN page_path TEXT");
 		if (!columns.includes("quote_verified")) this.db.exec("ALTER TABLE claims ADD COLUMN quote_verified INTEGER");
+		if (!columns.includes("reinforce_count")) this.db.exec("ALTER TABLE claims ADD COLUMN reinforce_count INTEGER NOT NULL DEFAULT 0");
 		this.vecVersion = loadVec(this.db, options.vecExtensionPath ?? null);
 		let hasFts = false;
 		try {
@@ -230,7 +238,7 @@ export class MemoryDb {
 			const markerId = claimIdInLine(content);
 			const claim = (markerId ? claimsById.get(markerId) : undefined) ?? claimsByLine.get(key);
 			if (!statusVisible(claim?.status ?? null, historical)) return;
-			const hit: SearchHit = { path, line, content, score, claimId: claim?.id ?? null, claimStatus: claim?.status ?? null };
+			const hit: SearchHit = { path, line, content, score, claimId: claim?.id ?? null, claimStatus: claim?.status ?? null, salience: claim ? salienceOf(claim) : null };
 			const existing = byKey.get(key);
 			if (!existing || hit.score > existing.score) byKey.set(key, hit);
 		};
@@ -284,7 +292,7 @@ export class MemoryDb {
 	insertClaim(claim: Claim): void {
 		this.db
 			.prepare(
-				"INSERT INTO claims (id, text, kind, section, status, confidence, source_quote, quote_verified, source_session, first_seen, last_seen, replaces, replaced_by, memory_path, memory_line, page_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO claims (id, text, kind, section, status, confidence, source_quote, quote_verified, source_session, first_seen, last_seen, replaces, replaced_by, memory_path, memory_line, page_path, reinforce_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				claim.id,
@@ -303,13 +311,14 @@ export class MemoryDb {
 				claim.memoryPath,
 				claim.memoryLine,
 				claim.pagePath,
+				claim.reinforceCount,
 			);
 	}
 
 	updateClaim(claim: Claim): void {
 		this.db
 			.prepare(
-				"UPDATE claims SET text = ?, kind = ?, section = ?, status = ?, confidence = ?, source_quote = ?, quote_verified = ?, source_session = ?, first_seen = ?, last_seen = ?, replaces = ?, replaced_by = ?, memory_path = ?, memory_line = ?, page_path = ? WHERE id = ?",
+				"UPDATE claims SET text = ?, kind = ?, section = ?, status = ?, confidence = ?, source_quote = ?, quote_verified = ?, source_session = ?, first_seen = ?, last_seen = ?, replaces = ?, replaced_by = ?, memory_path = ?, memory_line = ?, page_path = ?, reinforce_count = ? WHERE id = ?",
 			)
 			.run(
 				claim.text,
@@ -327,6 +336,7 @@ export class MemoryDb {
 				claim.memoryPath,
 				claim.memoryLine,
 				claim.pagePath,
+				claim.reinforceCount,
 				claim.id,
 			);
 	}
@@ -462,7 +472,7 @@ export class MemoryDb {
 			const markerId = claimIdInLine(content);
 			const claim = (markerId ? claimsById.get(markerId) : undefined) ?? claimsByLine.get(`${path}:${line}`);
 			if (!statusVisible(claim?.status ?? null, historical)) return;
-			hits.push({ path, line, content, score, claimId: claim?.id ?? null, claimStatus: claim?.status ?? null });
+			hits.push({ path, line, content, score, claimId: claim?.id ?? null, claimStatus: claim?.status ?? null, salience: claim ? salienceOf(claim) : null });
 		};
 		if (this.hasVec && vector.length === this.vecDim) {
 			try {
@@ -489,14 +499,17 @@ export class MemoryDb {
 
 // Merges keyword and semantic hits with reciprocal rank fusion. A hit present in both lists ranks
 // above a hit present in one, without mixing the two score scales. Order inside each input list is
-// its rank. The returned score is the fusion value, for display order only.
+// its rank. Salience adds a small bonus, worth about two rank positions at most, so a more salient
+// claim wins between comparable hits and never overrides a clearly better match. The returned
+// score is the fusion value, for display order only.
 export function mergeHits(keyword: SearchHit[], semantic: SearchHit[], maxResults: number): SearchHit[] {
 	const byKey = new Map<string, { hit: SearchHit; fusion: number }>();
 	const add = (hits: SearchHit[]) => {
 		hits.forEach((hit, index) => {
 			const key = `${hit.path}:${hit.line}`;
-			const entry = byKey.get(key) ?? { hit, fusion: 0 };
-			entry.fusion += 1 / (60 + index + 1);
+			const existing = byKey.get(key);
+			const entry = existing ?? { hit, fusion: 0 };
+			entry.fusion += 1 / (60 + index + 1) + (existing ? 0 : 0.0005 * (hit.salience ?? 0));
 			if (hit.claimId && !entry.hit.claimId) entry.hit = hit;
 			byKey.set(key, entry);
 		});

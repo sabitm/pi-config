@@ -148,11 +148,12 @@ function explain(cwd: string, target: string): string {
 
 async function runSearch(cwd: string, queries: string[], maxResults: number, historical = false): Promise<string> {
 	const location = locationFor(cwd);
+	// A pool twice the result size lets salience reorder comparable hits before the cut.
 	const keywordHits = withStore(cwd, (store) => {
 		reindex(store);
-		return store.db.search(queries, maxResults, { historical });
+		return store.db.search(queries, maxResults * 2, { historical });
 	});
-	let hits = keywordHits;
+	let hits = mergeHits(keywordHits, [], maxResults);
 	let semanticNote: string | undefined;
 	const { embedder, error } = configuredEmbedder();
 	if (error) {
@@ -164,7 +165,7 @@ async function runSearch(cwd: string, queries: string[], maxResults: number, his
 				const vectors = await embedder.embed(queries, "query");
 				const merged = new Map<string, (typeof keywordHits)[number]>();
 				for (const vector of vectors) {
-					for (const hit of store.db.semanticSearch(vector, embedder.name, maxResults, 0.3, historical)) {
+					for (const hit of store.db.semanticSearch(vector, embedder.name, maxResults * 2, 0.3, historical)) {
 						const key = `${hit.path}:${hit.line}`;
 						const existing = merged.get(key);
 						if (!existing || hit.score > existing.score) merged.set(key, hit);
@@ -413,7 +414,7 @@ export default function memory(pi: ExtensionAPI) {
 						? `Semantic search: configuration error: ${error}`
 						: embedder
 							? `Semantic search: ${embedder.name}, ${status.embedded} lines embedded, index ${status.vecVersion ? `sqlite-vec ${status.vecVersion}` : "brute-force cosine (sqlite-vec not loaded; run npm install in the extension directory to enable vec0)"}.`
-							: "Semantic search: off. Set MEMORY_EMBED_URL to an OpenAI-compatible embeddings endpoint, or MEMORY_EMBED_LOCAL=1 for the local EmbeddingGemma model via the managed llama-server.";
+							: "Semantic search: off. Set MEMORY_EMBED_URL to an OpenAI-compatible embeddings endpoint, or MEMORY_EMBED_LOCAL=1 for the local EmbeddingGemma model (MEMORY_EMBED_LOCAL=light for the faster granite model) via the managed llama-server.";
 					const synthesis = !synthesisExists(location.dir)
 						? "Synthesis: none yet. Run /memory synthesize."
 						: synthesisStale(location.dir, status.active)

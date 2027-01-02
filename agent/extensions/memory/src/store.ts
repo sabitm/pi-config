@@ -347,6 +347,7 @@ export function remember(store: MemoryStore, rawInput: RememberInput): RememberR
 	}
 	if (existing && existing.status === "active") {
 		existing.lastSeen = stamp;
+		existing.reinforceCount += 1;
 		if (input.sourceQuote) {
 			existing.sourceQuote = input.sourceQuote;
 			existing.quoteVerified = input.quoteVerified ?? null;
@@ -387,6 +388,7 @@ export function remember(store: MemoryStore, rawInput: RememberInput): RememberR
 		memoryPath: memoryFileName,
 		memoryLine: null,
 		pagePath: existing?.pagePath ?? null,
+		reinforceCount: existing?.reinforceCount ?? 0,
 	};
 	if (existing && existing.status === "superseded" && replaced && existing.replacedBy === replaced.id) {
 		// An explicit restore: the superseded text supersedes its own replacement. The row keeps

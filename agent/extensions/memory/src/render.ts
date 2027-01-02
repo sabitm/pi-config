@@ -1,5 +1,6 @@
 // Output formatting for the memory tools and the /memory command. No Pi imports.
 import type { Claim, SearchHit } from "./db.ts";
+import { salienceOf } from "./salience.ts";
 import type { HistoryHit } from "./history.ts";
 import { claimMarker, memoryFileName } from "./store.ts";
 import type { IndexResult, TidyReport } from "./tidy.ts";
@@ -33,7 +34,8 @@ export function renderSearch(hits: SearchHit[], historyHits: HistoryHit[], queri
 		const lines = hits.map((hit) => {
 			const status = hit.claimStatus ?? "unclaimed";
 			const claim = hit.claimId ? `\nClaim: ${hit.claimId} (${claimUri(hit.claimId)})` : "";
-			return `### ${citation(hit.path, hit.line)}\n- Memory URI: \`${memoryUri(hit.path, hit.line)}\`\n- Status: ${status}${claim}\n\n${displayLine(hit.content)}`;
+			const salience = hit.salience !== null ? `\n- Salience: ${hit.salience.toFixed(2)}` : "";
+			return `### ${citation(hit.path, hit.line)}\n- Memory URI: \`${memoryUri(hit.path, hit.line)}\`\n- Status: ${status}${salience}${claim}\n\n${displayLine(hit.content)}`;
 		});
 		parts.push(`## Memories\n\n${lines.join("\n\n")}`);
 	}
@@ -55,6 +57,7 @@ export function renderClaim(claim: Claim, lineText: string | null, linked: Map<s
 		`- Status: ${claim.status}`,
 		`- Kind: ${claim.kind}`,
 		`- Confidence: ${claim.confidence}`,
+		`- Salience: ${salienceOf(claim).toFixed(2)} (kind, confidence, recency, ${claim.reinforceCount} reinforcement${claim.reinforceCount === 1 ? "" : "s"})`,
 		`- First learned: ${claim.firstSeen}`,
 		`- Last reinforced: ${claim.lastSeen}`,
 		`- Source session: ${claim.sourceSession ?? "not recorded"}`,
