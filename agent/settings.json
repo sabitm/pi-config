@@ -2,10 +2,15 @@
   "lastChangelogVersion": "1.12.0",
   "theme": "dark",
   "tuiMode": "regular",
-  "defaultTools": ["+codemode"],
+  "defaultTools": [
+    "+codemode"
+  ],
   "packages": [
     "npm:@avifen/computer-use-linux@0.7.77",
     "./packages/pi-codemode-snippets",
     "npm:pi-subagents@0.91.0"
-  ]
+  ],
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:pi-subagents@0.91.0\",\"scope\":\"user\"}": "0.91.0"
+  }
 }

@@ -6,6 +6,7 @@
 // shared store at the base root. MEMORY_ROOT moves the base root. Transcript history and review
 // read only sessions recorded inside the current checkout. The data directories are runtime data
 // and stay out of git.
+import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -97,7 +98,8 @@ function configuredEmbedder(): { embedder: Embedder | null; error: string | null
 				managedServer = new ManagedServerEmbedder(local, localPrefixes(local.model, process.env), {
 					binDir: join(root, "bin"),
 					modelsDir: join(root, "models"),
-					stateFile: join(root, "llama-server.json"),
+					// Multiple Pi processes share the model cache, not ownership of the server.
+					stateFile: join(root, `llama-server-${randomUUID()}.json`),
 				});
 				embedderCache = { embedder: managedServer, error: null };
 			} else {
